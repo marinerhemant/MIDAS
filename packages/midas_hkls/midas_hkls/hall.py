@@ -158,11 +158,11 @@ def parse_hall(hsym: str) -> Tuple[str, List[SymOp], Tuple[int, int, int]]:
         # Inside the generator list.
         if field_type == FT_ORIGINSHIFT:
             # Grammar: '(' integer (whitespace integer){2} ')'
-            if ch == ")":
-                field_type = FT_DELIMITER
-                i += 1
-                continue
-            if ch == " " or ch == ",":
+            if ch in (")", " ", ","):
+                # ")" also ends a value: without this the LAST component of
+                # "(0 0 1)" was dropped.
+                if ch == ")":
+                    field_type = FT_DELIMITER
                 if sign_origin != 0 or origin_value != 0:
                     if origin_idx > 2:
                         raise HallSymbolError("Too many origin-shift values")

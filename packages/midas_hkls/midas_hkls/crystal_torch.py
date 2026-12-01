@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, List, Optional
 
 import numpy as np
 
-from .crystal import Atom, Crystal
+from .crystal import ORBIT_TOL, Atom, Crystal
 from .tables import STBF
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -243,17 +243,23 @@ def _build_expansion(crystal: Crystal, *, dedupe_tol: float) -> dict:
     out_op_idx: list[int] = []
     seen: dict[tuple[str, tuple[int, int, int]], None] = {}
     inv_tol = 1.0 / max(dedupe_tol, 1e-6)
+    orbit_tol = max(dedupe_tol, ORBIT_TOL)
     for j, atom in enumerate(crystal.atoms):
         x0 = np.array(atom.fract, dtype=float)
+        own: list[np.ndarray] = []          # distinct images of this atom
         for k, op in enumerate(ops):
             R = np.array(op.R, dtype=float).reshape(3, 3)
             t = np.array(op.t, dtype=float) / float(STBF)
             xnew = (R @ x0 + t) % 1.0
             key_grid = tuple(int(round(v * inv_tol)) % int(round(inv_tol)) for v in xnew)
             key = (atom.element, key_grid)
+            if any(np.abs((xnew - p) - np.round(xnew - p)).max() < orbit_tol
+                   for p in own):
+                continue
             if key in seen:
                 continue
             seen[key] = None
+            own.append(xnew)
             out_R.append(R)
             out_t.append(t)
             out_asu_idx.append(j)

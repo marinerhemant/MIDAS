@@ -127,6 +127,7 @@ class Crystal:
         """
         out: list[Atom] = []
         for atom in self.atoms:
+            first = len(out)             # this atom's own images start here
             x0 = np.array(atom.fract, dtype=float)
             U_aniso = np.array(atom.U_aniso, dtype=float) if atom.U_aniso else None
             for op in self.space_group.operations:
@@ -143,7 +144,8 @@ class Crystal:
                     U_aniso=tuple(_mat_to_u6(Unew)) if Unew is not None else None,
                     label=atom.label,
                 )
-                if not _is_duplicate(cand, out, dedupe_tol):
+                if (not _is_duplicate(cand, out[first:], max(dedupe_tol, ORBIT_TOL))
+                        and not _is_duplicate(cand, out[:first], dedupe_tol)):
                     out.append(cand)
         return out
 
@@ -186,6 +188,13 @@ def _u6_to_mat(u6: Sequence[float] | None) -> np.ndarray:
 def _mat_to_u6(m: np.ndarray) -> Tuple[float, float, float, float, float, float]:
     return (float(m[0, 0]), float(m[1, 1]), float(m[2, 2]),
             float(m[0, 1]), float(m[0, 2]), float(m[1, 2]))
+
+
+#: Fractional distance below which two images of ONE atom are the same site. A
+#: special position written to four decimals (0.3333 0.6667) misses itself by
+#: a few 1e-4 under the symmetry operations; with a tighter tolerance it was
+#: counted several times (hcp Ti came out with 6 atoms per cell, not 2).
+ORBIT_TOL = 5e-4
 
 
 def _is_duplicate(cand: Atom, existing: Iterable[Atom], tol: float) -> bool:

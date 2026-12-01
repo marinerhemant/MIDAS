@@ -76,6 +76,13 @@ def _by_hall() -> dict[str, _SgEntry]:
     return {e.hall_symbol.strip(): e for e in _load_table()}
 
 
+def _shift_origin(op: SymOp, v: Tuple[int, int, int]) -> SymOp:
+    """``op`` referred to an origin moved by ``v`` (units of 1/STBF)."""
+    R = op.R
+    t = [op.t[i] + v[i] - sum(R[3 * i + j] * v[j] for j in range(3)) for i in range(3)]
+    return SymOp.from_R_t(R, t)
+
+
 @dataclass
 class SpaceGroup:
     number: int
@@ -129,8 +136,12 @@ class SpaceGroup:
 
     @classmethod
     def _build_from_hall(cls, hall: str, sg_number: int) -> "SpaceGroup":
-        centering, generators, _origin = parse_hall(hall)
+        centering, generators, origin = parse_hall(hall)
         ops = expand_group(generators, LATTICE_TRANSLATIONS[centering])
+        if any(origin):
+            # Hall's origin shift v conjugates every operator: t' = t + (I - R) v.
+            # Ignoring it gave wrong operators for SG 151, 153 and 178-181.
+            ops = [_shift_origin(op, origin) for op in ops]
         # Canonical sort for reproducibility
         ops_sorted = tuple(sorted(ops, key=lambda o: (o.R, o.t)))
         return cls(

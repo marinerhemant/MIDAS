@@ -12,12 +12,15 @@ Install with::
 """
 from __future__ import annotations
 
+import math
+import warnings
 from pathlib import Path
 from typing import Optional
 
 from ..crystal import Atom, Crystal, U_to_B
 from ..lattice import Lattice
 from ..space_group import SpaceGroup
+from ..tables import crystal_system_for, laue_class_for
 
 
 __all__ = ["read_cif", "write_cif", "CifBackendError"]
@@ -84,6 +87,8 @@ def _read_via_gemmi(path: Path, block: Optional[str], gemmi) -> Crystal:
 
     sg = _resolve_spacegroup_gemmi(ss, gemmi)
 
+    aniso_b = _aniso_from_b(path, block, gemmi)
+
     atoms: list[Atom] = []
     for site in ss.sites:
         sym = site.type_symbol or site.element.name
@@ -96,6 +101,8 @@ def _read_via_gemmi(path: Path, block: Optional[str], gemmi) -> Crystal:
                 float(aniso.u11), float(aniso.u22), float(aniso.u33),
                 float(aniso.u12), float(aniso.u13), float(aniso.u23),
             )
+        if u_aniso is None:
+            u_aniso = aniso_b.get(site.label)
         atoms.append(
             Atom(
                 element=sym,
@@ -107,6 +114,55 @@ def _read_via_gemmi(path: Path, block: Optional[str], gemmi) -> Crystal:
             )
         )
     return Crystal(lattice=lat, space_group=sg, atoms=atoms, name=ss.name or path.stem)
+
+
+def _aniso_from_b(path: Path, block: Optional[str], gemmi) -> dict:
+    """``label -> U6`` from an ``_atom_site_aniso_B_ij`` loop (U = B / 8 pi^2).
+
+    gemmi's small-structure reader takes only the U form, so a B-form tensor
+    was silently dropped.
+    """
+    doc = gemmi.cif.read(str(path))
+    blk = doc[block] if block is not None and doc.find_block(block) else doc[0]
+    table = blk.find("_atom_site_aniso_",
+                     ["label", "B_11", "B_22", "B_33", "B_12", "B_13", "B_23"])
+    out = {}
+    for row in table:
+        values = [gemmi.cif.as_number(row[i]) for i in range(1, 7)]
+        if all(v == v for v in values):               # skip '.', '?' (NaN)
+            out[gemmi.cif.as_string(row[0])] = tuple(
+                float(v) / (8.0 * math.pi ** 2) for v in values)
+    return out
+
+
+def _with_number(sg: SpaceGroup, number: int) -> SpaceGroup:
+    """Operators from a Hall spelling outside our table carry no group number;
+    take it from the file."""
+    if not sg.number and number:
+        sg.number = int(number)
+        sg.crystal_system = crystal_system_for(sg.number)
+        sg.laue_class = laue_class_for(sg.number)
+    return sg
+
+
+def _suffixed_setting(symbol: str, suffix: str, number: int) -> SpaceGroup:
+    """``"P n c b" + "2"``: origin or axes suffix applied to the setting the
+    symbol names. Applying it to the bare number silently switched to the
+    standard axes."""
+    try:
+        base = SpaceGroup.from_hm(symbol)
+    except ValueError:
+        base = None
+    if base is not None and suffix in ("1", "2") and base.extension[:1] in ("1", "2"):
+        return SpaceGroup.from_number(base.number, extension=suffix + base.extension[1:])
+    return SpaceGroup.from_number(number, extension=suffix)
+
+
+def _warn_standard_setting(symbol: str, number: int) -> None:
+    warnings.warn(
+        f"CIF space group symbol {symbol!r} was not recognised; using the standard "
+        f"setting of space group {number}, which may not be the setting of the file",
+        UserWarning, stacklevel=3)
 
 
 def _resolve_spacegroup_gemmi(ss, gemmi) -> SpaceGroup:
@@ -126,9 +182,11 @@ def _resolve_spacegroup_gemmi(ss, gemmi) -> SpaceGroup:
     for candidate in (resolved_hall, hall):
         if candidate:
             try:
-                return SpaceGroup.from_hall(candidate)
+                sg = SpaceGroup.from_hall(candidate)
             except ValueError:
-                pass
+                continue
+            return _with_number(sg, ss.spacegroup.number
+                                if ss.spacegroup is not None else number)
 
     # 2. HM with explicit setting suffix → look up the matching extension.
     if hm:
@@ -136,7 +194,7 @@ def _resolve_spacegroup_gemmi(ss, gemmi) -> SpaceGroup:
         if m:
             ext = m.group(1)
             try:
-                return SpaceGroup.from_number(number, extension=ext)
+                return _suffixed_setting(_HM_EXT_RE.sub("", hm), ext, number)
             except ValueError:
                 pass
         try:
@@ -147,6 +205,8 @@ def _resolve_spacegroup_gemmi(ss, gemmi) -> SpaceGroup:
     # 3. Bare SG number → first table entry (origin choice 1 by sginfo convention).
     if number:
         try:
+            if hm:
+                _warn_standard_setting(hm, number)
             return SpaceGroup.from_number(number)
         except ValueError:
             pass
@@ -175,6 +235,10 @@ def _read_via_pycifrw(path: Path, block: Optional[str], CifFile) -> Crystal:
     sg = _resolve_spacegroup_pycifrw(blk)
 
     # pycifrw exposes atom_site columns as parallel lists (case-insensitive keys).
+    if "_atom_site_aniso_label" in blk:
+        warnings.warn("anisotropic displacement parameters are not read by the "
+                      "pycifrw CIF backend; install gemmi", UserWarning, stacklevel=2)
+
     labels = _list_or_empty(blk, "_atom_site_label")
     if not labels:
         # try fallback: use type_symbol if labels missing
@@ -227,24 +291,44 @@ def _strip_esd(v: str) -> str:
 
 
 def _resolve_spacegroup_pycifrw(blk) -> SpaceGroup:
-    for key in ("_space_group_IT_number", "_symmetry_Int_Tables_number"):
-        if key in blk and blk[key] not in ("", "?"):
+    """Hall symbol, then H-M symbol (with any ":R"/":2" suffix), then number.
+
+    The number names only the group; taking it first replaced a declared Pbnm,
+    P 1 21/n 1 or rhombohedral-axes setting with the standard one.
+    """
+    def values(*keys):
+        for key in keys:
+            if key in blk and blk[key] not in ("", "?"):
+                yield str(blk[key]).strip().strip("'\"")
+
+    number = None
+    for v in values("_space_group_IT_number", "_symmetry_Int_Tables_number"):
+        try:
+            number = int(v)
+            break
+        except ValueError:
+            pass
+    for v in values("_space_group_name_Hall", "_symmetry_space_group_name_Hall"):
+        try:
+            return _with_number(SpaceGroup.from_hall(v), number)
+        except ValueError:
+            pass
+    for v in values("_space_group_name_H-M_alt", "_symmetry_space_group_name_H-M"):
+        m = _HM_EXT_RE.search(v)
+        if m and number is not None:
             try:
-                return SpaceGroup.from_number(int(blk[key]))
+                return _suffixed_setting(_HM_EXT_RE.sub("", v), m.group(1), number)
             except ValueError:
                 pass
-    for key in ("_space_group_name_H-M_alt", "_symmetry_space_group_name_H-M"):
-        if key in blk and blk[key] not in ("", "?"):
-            try:
-                return SpaceGroup.from_hm(str(blk[key]).strip().strip("'\""))
-            except ValueError:
-                pass
-    for key in ("_space_group_name_Hall", "_symmetry_space_group_name_Hall"):
-        if key in blk and blk[key] not in ("", "?"):
-            try:
-                return SpaceGroup.from_hall(str(blk[key]).strip().strip("'\""))
-            except ValueError:
-                pass
+        try:
+            return SpaceGroup.from_hm(_HM_EXT_RE.sub("", v))
+        except ValueError:
+            pass
+    if number is not None:
+        for v in values("_space_group_name_H-M_alt", "_symmetry_space_group_name_H-M"):
+            _warn_standard_setting(v, number)
+            break
+        return SpaceGroup.from_number(number)
     raise ValueError("CIF has no resolvable space-group identifier")
 
 
