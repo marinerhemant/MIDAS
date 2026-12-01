@@ -54,10 +54,10 @@ Pass ``max_workers`` explicitly rather than defaulting to ``os.cpu_count()``: a 
 running inside its own worker pool (e.g. a raster-position-level
 :func:`midas_defect.bootstrap.parallel.bootstrap_pool` across many positions) must be able to
 keep these inner thread pools at 1 to avoid oversubscribing the same cores twice.
-:func:`choose_sectors` only threads its OWN candidate loop -- it always calls
-:func:`subtract_background` with ``max_workers=1`` internally, never forwarding its own
-``max_workers`` down, since nesting a frame-level pool inside each of its already-parallel
-candidate threads would oversubscribe rather than help.
+:func:`choose_sectors` treats ``max_workers`` as one total budget: it threads its own
+candidate loop first and hands each candidate's :func:`subtract_background` only the threads
+left over (``max_workers // concurrent candidates``), so pools nest without ever exceeding the
+budget.
 
 References
 ----------
@@ -426,36 +426,58 @@ def choose_sectors(frames: np.ndarray,
     Returns the winning subtracted stack together with the full comparison
     table, so the choice is auditable rather than asserted.
 
-    ``max_workers`` (default 1, i.e. today's serial behaviour) runs that many candidates at once
-    on their own threads -- see the module docstring's "Why ``max_workers`` means threads, not
-    processes". Each candidate's own :func:`subtract_background` call is kept serial regardless
-    of this value: nesting a frame-level thread pool inside each already-parallel candidate
-    thread would oversubscribe the same cores twice rather than help. Candidates are reduced to
-    the winner in ``candidates``' own order, not completion order, so a tied ``neg_over_pos``
-    keeps the same winner as the serial loop for any ``max_workers``.
+    ``max_workers`` (default 1, i.e. today's serial behaviour) is a total thread budget -- see
+    the module docstring's "Why ``max_workers`` means threads, not processes". Up to
+    ``min(max_workers, len(candidates))`` candidates run at once, and each candidate's own
+    :func:`subtract_background` frame loop gets ``max_workers // that`` threads, so the total
+    never exceeds ``max_workers`` and a single-candidate call still uses the whole budget.
+    Candidates are reduced to the winner in ``candidates``' own order, not completion order, so
+    a tied ``neg_over_pos`` keeps the same winner as the serial loop for any ``max_workers``.
+
+    Memory: each candidate produces a full float32 subtracted stack. Losing stacks are freed
+    as soon as they are beaten, so at most ``min(max_workers, len(candidates)) + 1`` stacks
+    are alive at once (2 when serial).
     """
-    def _run_one(n: int) -> Tuple[np.ndarray, int, int]:
+    def _run_one(n: int, inner: int) -> Tuple[np.ndarray, int, int]:
         stack = subtract_background(frames, tth_deg, azimuth_deg, mask,
-                                    n_sectors=int(n), tth_bin=tth_bin, max_workers=1)
+                                    n_sectors=int(n), tth_bin=tth_bin, max_workers=inner)
         pos, neg = count_signed_blobs(stack, mask, threshold=threshold,
                                       min_vol=min_vol)
         return stack, pos, neg
 
+    candidates = list(candidates)
     n_workers = max(1, min(int(max_workers), len(candidates)))
-    if n_workers <= 1:
-        results = [_run_one(n) for n in candidates]
-    else:
-        with ThreadPoolExecutor(max_workers=n_workers) as ex:
-            results = list(ex.map(_run_one, candidates))   # map preserves input order
+    # Threads the candidate pool cannot use (fewer candidates than max_workers, e.g. the common
+    # single-candidate call once a panel's n_sectors is known) go to each candidate's own frame
+    # loop instead, so the total stays <= max_workers and a one-candidate call is not serial.
+    inner_workers = max(1, int(max_workers) // n_workers)
 
     rows = []
     best: Optional[Tuple[float, int, np.ndarray]] = None
-    for n, (stack, pos, neg) in zip(candidates, results):
+
+    def _reduce(n: int, stack: np.ndarray, pos: int, neg: int) -> None:
+        nonlocal best
         ratio = neg / max(pos, 1)
         rows.append({"n_sectors": int(n), "positive": pos, "negative": neg,
                      "neg_over_pos": ratio})
         if best is None or ratio < best[0]:
             best = (ratio, int(n), stack)
+
+    # Reduce to the running best as results arrive, in `candidates` order, so a losing
+    # candidate's full subtracted stack is freed instead of every candidate's stack being held
+    # until the end (that held len(candidates) full float32 stacks at once). The threaded path
+    # runs candidates in waves of n_workers for the same reason: at most n_workers + 1 stacks
+    # (one wave plus the running best) are alive at any time.
+    if n_workers <= 1:
+        for n in candidates:
+            _reduce(n, *_run_one(n, inner_workers))
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            for i in range(0, len(candidates), n_workers):
+                wave = candidates[i:i + n_workers]
+                for n, res in zip(wave, list(ex.map(lambda m: _run_one(m, inner_workers), wave))):
+                    _reduce(n, *res)
+                del res
     assert best is not None
     return BackgroundChoice(n_sectors=best[1], stack=best[2],
                             table=pd.DataFrame(rows))
@@ -510,6 +532,11 @@ def _close_one(binary: np.ndarray, size: int) -> np.ndarray:
     return closed
 
 
+#: Working-set budget of :func:`_bridge_gaps`: total bytes of boolean input in flight across all
+#: concurrent frame chunks.
+_BRIDGE_CHUNK_BYTES = 32 * 2**20
+
+
 def _bridge_gaps(binary: np.ndarray, mask: np.ndarray, size: int, *,
                  max_workers: int = 1) -> np.ndarray:
     """Reconnect a feature cut by a detector gap, frame by frame.
@@ -518,29 +545,42 @@ def _bridge_gaps(binary: np.ndarray, mask: np.ndarray, size: int, *,
     closing shows the feature continues on both sides. Nothing is invented in
     blank regions: a closing that spans a gap requires signal on either side.
 
-    ``max_workers > 1`` splits the frame axis into that many contiguous chunks and closes each
-    on its own thread (``scipy.ndimage``'s filter/morphology C code releases the GIL for long
-    enough that this is real parallelism, not pickling-bound multiprocessing -- see the module
-    docstring's "Why ``max_workers`` means threads, not processes"). Each chunk is written to
-    its own disjoint slice of ``closed``, so the result is identical to the serial, unchunked
-    call for any ``max_workers``, not just usually-the-same.
+    The frame axis is processed in contiguous chunks, with ``_BRIDGE_CHUNK_BYTES`` of input in
+    flight in total across the concurrent chunks (and at least one chunk per worker), which
+    keeps the closing's temporaries chunk-sized rather than stack-sized. ``max_workers > 1`` closes chunks on that many threads
+    (``scipy.ndimage``'s filter/morphology C code releases the GIL for long enough that this is
+    real parallelism, not pickling-bound multiprocessing -- see the module docstring's "Why
+    ``max_workers`` means threads, not processes"). The structuring element has no extent
+    along the frame axis and each chunk writes only its own disjoint slice of the output, so
+    the result is identical to one unchunked call for any chunk size and any ``max_workers``.
     """
     if size <= 1:
         return binary
-    n_workers = max(1, min(int(max_workers), binary.shape[0]))
+    n = binary.shape[0]
+    n_workers = max(1, min(int(max_workers), n))
+    # Frame-axis chunks bound the working set: closing the whole stack in one call holds
+    # several full-stack temporaries at once (each separable pass allocates a new array, plus
+    # the mask-AND and the final OR). Per chunk the temporaries are chunk-sized, and the result
+    # is written into `out` in place. The budget is shared by the n_workers chunks in flight,
+    # and there is at least one chunk per worker so every thread has work.
+    frame_bytes = max(1, int(np.prod(binary.shape[1:])) * binary.itemsize)
+    chunk = max(1, min(_BRIDGE_CHUNK_BYTES // (frame_bytes * n_workers), -(-n // n_workers)))
+    starts = range(0, n, chunk)
+    out = binary.copy()
+
+    def _work(k0: int) -> None:
+        sl = slice(k0, min(k0 + chunk, n))
+        closed = _close_one(binary[sl], size)
+        np.logical_and(closed, mask, out=closed)
+        np.logical_or(out[sl], closed, out=out[sl])
+
     if n_workers <= 1:
-        closed = _close_one(binary, size)
+        for k0 in starts:
+            _work(k0)
     else:
-        closed = np.empty_like(binary)
-        bounds = np.linspace(0, binary.shape[0], n_workers + 1).astype(int)
-        slices = [slice(int(bounds[i]), int(bounds[i + 1])) for i in range(n_workers)]
-
-        def _work(sl: slice) -> None:
-            closed[sl] = _close_one(binary[sl], size)
-
         with ThreadPoolExecutor(max_workers=n_workers) as ex:
-            list(ex.map(_work, slices))
-    return binary | (mask[None, :, :] & closed)
+            list(ex.map(_work, starts))
+    return out
 
 
 def _split_blob(sub_img: np.ndarray, sub_mask: np.ndarray,

@@ -806,3 +806,86 @@ def test_find_blobs_3d_max_workers_is_bit_identical():
                                     max_workers=max_workers)
         assert counts == ref_counts
         assert out.equals(ref)
+
+
+# ---------------------------------------------------------------------------
+# memory bounds: chunked gap bridging, choose_sectors' running reduction
+# ---------------------------------------------------------------------------
+
+
+def test_bridge_gaps_frame_chunking_is_bit_identical(monkeypatch):
+    """Chunk size is a memory knob only: one frame per chunk, a size that does not divide the
+    stack, and a single whole-stack chunk must all give the unchunked box-closing result,
+    serial and threaded, odd (separable) and even (generic box) sizes."""
+    import midas_defect.ingest as ing
+    rng = np.random.default_rng(20261201)
+    nf, ny, nx = 11, 26, 31
+    binary = rng.random((nf, ny, nx)) < 0.05
+    mask = rng.random((ny, nx)) < 0.1
+    frame_bytes = ny * nx
+    for size in (3, 4, 21):
+        ref = _reference_bridge_gaps(binary, mask, size)
+        for frames_per_chunk in (1, 3, nf + 5):
+            for max_workers in (1, 2, 4):
+                monkeypatch.setattr(ing, "_BRIDGE_CHUNK_BYTES",
+                                    frames_per_chunk * frame_bytes * max_workers)
+                out = _bridge_gaps(binary, mask, size, max_workers=max_workers)
+                assert np.array_equal(out, ref), (size, frames_per_chunk, max_workers)
+    assert not np.shares_memory(_bridge_gaps(binary, mask, 3), binary)
+
+
+def _spy_subtract_background(monkeypatch):
+    """Wrap ingest.subtract_background; record each call's max_workers and, at each call, how
+    many stacks from EARLIER calls are still alive (weakrefs)."""
+    import gc
+    import weakref
+    import midas_defect.ingest as ing
+    real = ing.subtract_background
+    log = {"max_workers": [], "alive_at_call": [], "refs": []}
+
+    def spy(*args, **kw):
+        gc.collect()
+        log["alive_at_call"].append(sum(r() is not None for r in log["refs"]))
+        log["max_workers"].append(kw.get("max_workers", 1))
+        out = real(*args, **kw)
+        log["refs"].append(weakref.ref(out))
+        return out
+
+    monkeypatch.setattr(ing, "subtract_background", spy)
+    return log
+
+
+def test_choose_sectors_gives_unused_thread_budget_to_the_frame_loop(monkeypatch):
+    tth, azi, _ = _geom()
+    frames = _add_spot(_blank(), 4, 60, 65, 900.0)
+    mask = build_mask(frames).mask
+    ref = choose_sectors(frames, tth, azi, mask, candidates=(8,), max_workers=1)
+    log = _spy_subtract_background(monkeypatch)
+    out = choose_sectors(frames, tth, azi, mask, candidates=(8,), max_workers=6)
+    assert log["max_workers"] == [6]                # one candidate: whole budget to frames
+    assert np.array_equal(out.stack, ref.stack)
+    log["max_workers"].clear()
+    choose_sectors(frames, tth, azi, mask, candidates=(1, 8, 24, 48, 96), max_workers=12)
+    assert log["max_workers"] == [2] * 5            # 5 concurrent candidates x 2 threads <= 12
+    log["max_workers"].clear()
+    choose_sectors(frames, tth, azi, mask, candidates=(1, 8, 24), max_workers=1)
+    assert log["max_workers"] == [1] * 3
+
+
+def test_choose_sectors_frees_losing_stacks_as_it_goes(monkeypatch):
+    """Serial: when candidate i starts, at most the running best from earlier candidates is
+    still alive (it used to keep every candidate's full stack until the end). Threaded in
+    waves of max_workers: at most one wave plus the running best."""
+    tth, azi, _ = _geom()
+    frames = _add_ring(_add_spot(_blank(), 4, 60, 65, 900.0), 20.0, 500.0, sigma=1.5)
+    mask = build_mask(frames).mask
+    cands = (1, 8, 24, 48, 96)
+    ref = choose_sectors(frames, tth, azi, mask, candidates=cands, max_workers=1)
+    log = _spy_subtract_background(monkeypatch)
+    out = choose_sectors(frames, tth, azi, mask, candidates=cands, max_workers=1)
+    assert max(log["alive_at_call"]) <= 1, log["alive_at_call"]
+    assert out.n_sectors == ref.n_sectors and np.array_equal(out.stack, ref.stack)
+    log["alive_at_call"].clear(); log["refs"].clear()
+    out = choose_sectors(frames, tth, azi, mask, candidates=cands, max_workers=2)
+    assert max(log["alive_at_call"]) <= 2 + 1, log["alive_at_call"]
+    assert out.table.equals(ref.table) and np.array_equal(out.stack, ref.stack)
