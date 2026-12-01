@@ -337,8 +337,32 @@ class IngestBundle:
     ingest_counts: dict
 
 
+def _usable_cpu_count() -> Optional[int]:
+    """CPUs this process may actually run on, or ``None`` if unknown.
+
+    ``os.cpu_count()`` reports every core on the machine, which on a batch node (PBS/Slurm
+    cpuset, a container CPU limit applied through affinity) is more than the job was given,
+    and threading to it oversubscribes the job's own allocation. Prefer the affinity mask
+    where the platform exposes one (Python 3.13's ``os.process_cpu_count``, else Linux's
+    ``os.sched_getaffinity``); macOS and Windows fall back to ``os.cpu_count()``.
+    """
+    fn = getattr(os, "process_cpu_count", None)
+    if fn is not None:
+        return fn()
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            return len(os.sched_getaffinity(0))
+        except OSError:
+            pass
+    return os.cpu_count()
+
+
 def _resolve_max_workers(max_workers: Optional[int]) -> int:
-    """``None`` -> ``os.cpu_count() - 2`` when more than one CPU is visible, else ``1``.
+    """``None`` -> usable CPUs minus 2, never below ``1``; an explicit value must be ``>= 1``.
+
+    "Usable CPUs" is :func:`_usable_cpu_count` (the affinity mask where available, so a batch
+    job does not thread past its own allocation). The floor matters on small machines: 1 or
+    2 usable CPUs resolve to ``1``, not ``0`` or a negative count.
 
     Shared by :func:`_ingest_position` (threads :func:`subtract_background`/
     :func:`find_blobs_3d`) and :func:`reduce_one_position`'s own cell-bootstrap threading
@@ -350,9 +374,12 @@ def _resolve_max_workers(max_workers: Optional[int]) -> int:
     same cores twice.
     """
     if max_workers is not None:
-        return int(max_workers)
-    n_cpu = os.cpu_count()
-    return 1 if n_cpu is None or n_cpu <= 1 else n_cpu - 2
+        n = int(max_workers)
+        if n < 1:
+            raise ValueError(f"max_workers must be >= 1 or None, got {max_workers!r}")
+        return n
+    n_cpu = _usable_cpu_count()
+    return 1 if n_cpu is None else max(1, n_cpu - 2)
 
 
 def _ingest_position(frames: np.ndarray, geom: Geometry, *,
@@ -973,7 +1000,7 @@ def reduce_raster_block(
     Forces ``ingest_kwargs["max_workers"] = 1`` and ``cell_bootstrap_max_workers = 1`` unless
     the caller's own ``position_kwargs`` already sets them: this function's own shards already
     run as separate OS processes (see above), so ``_ingest_position``'s and
-    :func:`midas_hkls.refine_cell_joint`'s default of ``os.cpu_count() - 2`` inner threads PER
+    :func:`midas_hkls.refine_cell_joint`'s default of usable-CPUs-minus-2 inner threads PER
     SHARD would oversubscribe the same cores by however many shards share the node -- see
     ``ingest``'s module docstring, "Why ``max_workers`` means threads, not processes".
     """

@@ -473,3 +473,30 @@ def test_raster_wide_asymmetry_sign_test_pools_multiple_domains_per_position():
     rows = [dict(domains=[dict(hkl=hkl_h, a=4.0, b=3.9), dict(hkl=hkl_k, a=3.9, b=4.0)])] * 10
     r = raster_wide_asymmetry_sign_test(rows)
     assert r["n_domains_pooled"] == 20
+
+
+# ---------------------------------------------------------------------------
+# _resolve_max_workers: default thread count, never below 1
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("usable,expected", [(None, 1), (1, 1), (2, 1), (3, 1), (4, 2), (12, 10)])
+def test_resolve_max_workers_default_has_a_floor_of_one(monkeypatch, usable, expected):
+    import midas_defect.raster as ra
+    monkeypatch.setattr(ra, "_usable_cpu_count", lambda: usable)
+    assert ra._resolve_max_workers(None) == expected
+
+
+def test_resolve_max_workers_explicit_values():
+    import midas_defect.raster as ra
+    assert ra._resolve_max_workers(1) == 1
+    assert ra._resolve_max_workers(7) == 7
+    for bad in (0, -3):
+        with pytest.raises(ValueError, match="max_workers"):
+            ra._resolve_max_workers(bad)
+
+
+def test_usable_cpu_count_is_positive_and_not_above_cpu_count():
+    import os
+    import midas_defect.raster as ra
+    n = ra._usable_cpu_count()
+    assert n is None or 1 <= n <= (os.cpu_count() or n)

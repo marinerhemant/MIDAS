@@ -285,7 +285,7 @@ def _pass1_one_position(p: int, loader: Callable[[int], np.ndarray], geom: Geome
     :func:`recover_domains_across_raster` passes ``1`` here whenever it dispatches this
     function across its own ``ProcessPoolExecutor`` (``n_workers > 1``): that pool is itself
     ``n_workers`` OS processes, so letting each one ALSO default to ``_ingest_position``'s
-    ``os.cpu_count() - 2`` inner thread pool would oversubscribe the same cores by roughly
+    usable-CPUs-minus-2 inner thread pool would oversubscribe the same cores by roughly
     ``n_workers``x -- see ``ingest``'s module docstring, "Why ``max_workers`` means threads,
     not processes".
     """
@@ -421,8 +421,8 @@ def recover_domains_across_raster(
     parallel = n_workers is not None and n_workers > 1
     # Force _ingest_position's inner thread pool to 1 whenever pass 1 ITSELF is already a pool
     # of n_workers OS processes -- otherwise each process would also default to
-    # os.cpu_count() - 2 threads, oversubscribing by roughly n_workers x. Sequential dispatch
-    # (parallel=False) keeps _ingest_position's own smart default (None -> cpu_count() - 2).
+    # usable-CPUs-minus-2 threads, oversubscribing by roughly n_workers x. Sequential dispatch
+    # (parallel=False) keeps _ingest_position's own smart default (None -> usable CPUs - 2, floor 1).
     ingest_max_workers = 1 if parallel else None
     # Same reasoning for reduce_one_position's own cell-bootstrap thread pool
     # (midas_hkls.refine_cell_joint's n_bootstrap resamples) -- setdefault so an explicit
