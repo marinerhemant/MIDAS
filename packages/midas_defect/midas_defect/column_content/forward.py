@@ -48,28 +48,6 @@ def _phi_d(q, wavelength_A, wedge_rad):
     return math.atan2(Bc, A), math.acos(max(-1.0, min(1.0, C / R)))
 
 
-def _qlab_to_pixel_bisect(qlab: torch.Tensor, geom: Geometry):
-    """:func:`~midas_defect.geometry.qlab_to_pixel` over a batch, isolating non-convergent
-    rows by bisection instead of raising for the whole batch.
-
-    Base case ``n <= 1``: a single ray that still fails to converge becomes NaN -- the same
-    "ray never lands on screen" outcome :func:`~midas_defect.geometry.qlab_to_pixel`'s own
-    forward-going check already reports for other rays, and what the per-ray try/except this
-    replaces used to produce for that ray.
-    """
-    n = qlab.shape[0]
-    try:
-        r, c = qlab_to_pixel(qlab, geom, device="cpu", dtype=DT, tol_px=TOL_PX)
-        return r.detach().cpu().numpy(), c.detach().cpu().numpy()
-    except RuntimeError:
-        if n <= 1:
-            return np.full(1, np.nan), np.full(1, np.nan)
-        mid = n // 2
-        r1, c1 = _qlab_to_pixel_bisect(qlab[:mid], geom)
-        r2, c2 = _qlab_to_pixel_bisect(qlab[mid:], geom)
-        return np.concatenate([r1, r2]), np.concatenate([c1, c2])
-
-
 def observable_reflections(U: np.ndarray, B: np.ndarray, hkl_all: np.ndarray, geom: Geometry, *,
                            omega_sign: int = 1, two_theta_min_deg: float = 0.0) -> Observable:
     """Numpy reference prediction (the same loop as :func:`midas_defect.synthetic.synthetic_position_frames`), also
@@ -109,23 +87,21 @@ def observable_reflections(U: np.ndarray, B: np.ndarray, hkl_all: np.ndarray, ge
         z = np.zeros(0)
         return Observable(np.zeros((0, 3), int), z.astype(int), z.astype(int), z, z, z, z)
 
-    # Pass 2: batched qsample_to_qlab + qlab_to_pixel over every survivor, instead of one
-    # qlab_to_pixel dispatch per survivor. qlab_to_pixel's Newton convergence check is a single
-    # worst-residual-over-the-WHOLE-batch test, so one non-convergent ray (common: measured
-    # 11/15 random orientations on a real geometry/cell FAIL to converge as one full batch of
-    # ~800-1200 survivors, usually from one or two grazing/backward-going rays) raises for the
-    # whole batch, unlike the original per-ray try/except (which just skipped that one ray). A
-    # plain "batch, and on failure fall back to one call per survivor" was tried and MEASURED
-    # WORSE than the original on real data (same eventual per-row cost, plus the wasted failed
-    # batch attempt) -- so failures bisect instead: recurse into halves only where they fail,
-    # isolating however few bad rays there are into ever-smaller sub-batches while everything
-    # else still gets one call per surviving half. Measured on 15 random orientations of a real
-    # geometry/cell (969-1243 survivors each): 7.0x faster in total than one call per survivor,
-    # bit-identical results every time.
+    # Pass 2: one batched qsample_to_qlab + qlab_to_pixel over every survivor, instead of one
+    # qlab_to_pixel dispatch per survivor. qlab_to_pixel's default convergence test is the
+    # worst residual over the WHOLE batch, so a single ray that cannot converge (common when
+    # hkl_all reaches far past the detector edge: the distortion polynomial is evaluated well
+    # outside its calibrated range and Newton diverges) would raise for the whole batch.
+    # on_nonconvergence="nan" decides convergence per ray instead -- each ray stops at the step
+    # a single-ray call would stop at, and a ray that never converges comes back NaN, exactly
+    # the outcome of the original per-ray try/except (which skipped that ray). One call, no
+    # matter how many rays diverge.
     q_t = torch.as_tensor(np.stack(sv_q), dtype=DT)
     w_t = torch.as_tensor(np.asarray(sv_w), dtype=DT)
     qlab = qsample_to_qlab(q_t, w_t, wedge)
-    rows, cols = _qlab_to_pixel_bisect(qlab, geom)
+    r_t, c_t = qlab_to_pixel(qlab, geom, device="cpu", dtype=DT, tol_px=TOL_PX,
+                             on_nonconvergence="nan")
+    rows, cols = r_t.detach().cpu().numpy(), c_t.detach().cpu().numpy()
 
     out = dict(hkl=[], branch=[], wrap=[], frame=[], row=[], col=[], tth=[])
     for i in range(len(sv_hkl)):

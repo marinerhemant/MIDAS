@@ -360,6 +360,7 @@ def qlab_to_pixel(
     tol_px: Optional[float] = None,
     device: Optional[Union[str, torch.device]] = None,
     dtype: Optional[Union[str, torch.dtype]] = None,
+    on_nonconvergence: str = "raise",
 ):
     """Lab-frame q-vector (1/Å) → detector pixel ``(rows, cols)``. Inverse of
     :func:`pixel_to_qlab`.
@@ -379,7 +380,21 @@ def qlab_to_pixel(
     does not go forward (``k_f·x̂ <= 0``) — those reflections cannot land on a
     downstream detector and must not be silently projected to a finite pixel.
 
-    Raises ``RuntimeError`` if the iteration does not reach ``tol_px``.
+    Raises ``RuntimeError`` if the iteration does not reach ``tol_px``. The
+    convergence test is the worst residual over the WHOLE batch, so one ray
+    that cannot converge (typically a reflection far off the detector, where
+    the distortion polynomial is evaluated well outside its calibrated range
+    and the iteration diverges) fails the batch.
+
+    ``on_nonconvergence="nan"`` instead treats every ray on its own: each ray
+    stops iterating at the first step its own residual is below ``tol_px``
+    (later iterations run only on the rays still unconverged), and a ray that
+    has not converged after ``max_iter`` steps, or whose residual has gone
+    non-finite, comes back as NaN, the same outcome as a backward-going ray.
+    Each ray therefore follows exactly the iteration a single-ray call would
+    follow, and a batch costs one call instead of one call per ray or a
+    bisection over failing sub-batches. The default ``"raise"`` path is
+    unchanged.
 
     ``tol_px`` defaults to what the working dtype can actually deliver:
     ``max(1e-3, 8 * eps * max|coordinate|)``. The previous fixed default of
@@ -391,6 +406,9 @@ def qlab_to_pixel(
     """
     from midas_transforms.fit_setup.transform import apply_tilt_distortion
 
+    if on_nonconvergence not in ("raise", "nan"):
+        raise ValueError(
+            f"on_nonconvergence must be 'raise' or 'nan', got {on_nonconvergence!r}")
     device_ = resolve_device(device)
     dtype_ = resolve_dtype(device_, dtype)
     q = torch.as_tensor(qlab, dtype=dtype_, device=device_)
@@ -423,6 +441,10 @@ def qlab_to_pixel(
     rows = g["bcz"] + Z_target / px
 
     tol_um = tol_px * float(px)
+    if on_nonconvergence == "nan":
+        return _qlab_to_pixel_per_ray(
+            rows, cols, Y_target, Z_target, forward, g, p_coeffs, rho_d, tol_um,
+            int(max_iter), apply_tilt_distortion)
     for _ in range(int(max_iter)):
         Yg, Zg = apply_tilt_distortion(
             cols, rows, Lsd=g["lsd"], BC_y=g["bcy"], BC_z=g["bcz"],
@@ -444,6 +466,51 @@ def qlab_to_pixel(
 
     nan = torch.full_like(rows, float("nan"))
     return torch.where(forward, rows, nan), torch.where(forward, cols, nan)
+
+
+def _qlab_to_pixel_per_ray(rows0, cols0, Y_target, Z_target, forward, g, p_coeffs, rho_d,
+                           tol_um, max_iter, apply_tilt_distortion):
+    """:func:`qlab_to_pixel`'s ``on_nonconvergence="nan"`` iteration (see its docstring).
+
+    The same update as the batch loop, but convergence is decided per ray and each step
+    runs only on the rays still active. A ray's iterate is fixed once its own
+    ``max(|dY|, |dZ|) < tol_um``; that is the single-ray stopping rule, so the returned pixel
+    is the one a one-ray call returns. Updates are out of place (``index_put``), so the result
+    stays differentiable.
+    """
+    shape = rows0.shape
+    rows = rows0.reshape(-1)
+    cols = cols0.reshape(-1)
+    Yt = Y_target.reshape(-1)
+    Zt = Z_target.reshape(-1)
+    px = g["px"]
+    converged = torch.zeros(rows.shape, dtype=torch.bool, device=rows.device)
+    active = torch.arange(rows.numel(), device=rows.device)
+    for _ in range(max_iter):
+        if active.numel() == 0:
+            break
+        c_a, r_a = cols[active], rows[active]
+        Yg, Zg = apply_tilt_distortion(
+            c_a, r_a, Lsd=g["lsd"], BC_y=g["bcy"], BC_z=g["bcz"],
+            tx=g["tx"], ty=g["ty"], tz=g["tz"], p_coeffs=p_coeffs,
+            px=px, rho_d=rho_d,
+        )
+        dY = Yt[active] - Yg
+        dZ = Zt[active] - Zg
+        res = torch.maximum(dY.abs(), dZ.abs())
+        done = res < tol_um
+        converged = converged.index_put((active[done],), torch.ones_like(done[done]))
+        # NaN/inf can never come back below tol: drop those rays now instead of iterating them
+        # to max_iter. They stay unconverged and are returned as NaN.
+        keep = ~done & torch.isfinite(res)
+        idx = active[keep]
+        cols = cols.index_put((idx,), c_a[keep] - dY[keep] / px)
+        rows = rows.index_put((idx,), r_a[keep] + dZ[keep] / px)
+        active = idx
+    ok = (converged & forward.reshape(-1))
+    nan = torch.full_like(rows, float("nan"))
+    return (torch.where(ok, rows, nan).reshape(shape),
+            torch.where(ok, cols, nan).reshape(shape))
 
 
 def qlab_to_qsample(
