@@ -128,6 +128,11 @@ class AutoCalibrationResult:
     #: carry the transform separately, by hand, in parallel with this object.
     #: ``NrPixelsY``/``NrPixelsZ`` are the counts AFTER it is applied.
     im_trans: Tuple[int, ...] = ()
+    #: The distortion normalisation radius (um) the fit actually used:
+    #: ``rho = R_um / rho_d_um``.  It comes from the SEED beam centre, so it
+    #: cannot be recomputed exactly from the refined geometry.  0 on results
+    #: made before it was recorded.
+    rho_d_um: float = 0.0
     # Quality + provenance
     post_residual_strain_uE: Optional[float] = None
     in_loop_strain_uE: Optional[float] = None
@@ -218,6 +223,7 @@ class AutoCalibrationResult:
         EtaMax: float = 180.0,
         EtaBinSize: float = 5.0,
         RhoD: Optional[float] = None,
+        residual_corr_map: Optional[str] = None,
     ):
         """Convert this calibration into a ``midas_integrate_v2.IntegrationSpec``.
 
@@ -227,52 +233,51 @@ class AutoCalibrationResult:
         than transcribing eight numbers by hand -- which is exactly where a
         sign or unit error enters.
 
-        Two things this handles that a hand-written conversion tends to miss:
+        The geometry is complete: refined centre, distance and tilts, the
+        distortion terms (v2 names; legacy ``p0..p3`` are a different, permuted
+        convention), the radius ``RhoD`` they are normalised by, the image
+        transform the fit was made in, and the residual radial correction map
+        when the calibration wrote one.  Releases up to 0.26.0 set none of the
+        last three, so refined distortion was evaluated against the spec's
+        default radius.
 
-        * **The spec's geometry fields are ``torch.Tensor``, not float.** They
-          are declared that way so the spec stays differentiable for joint
-          refinement. A plain float survives construction and then fails inside
-          ``spec.device()``, a long way from the call site.
-        * **Distortion naming.** ``self.distortion`` is already in v2 named
-          form (``iso_R2``, ``a1..a6``, ``phi1..phi6``), which is what this
-          pipeline refines, so it is forwarded as-is. Legacy ``p0..p3`` vectors
-          are a DIFFERENT convention and the mapping between them is a
-          permutation, not positional -- see
-          ``midas_distortion.V1_TO_V2_DISTORTION``. Do not mix the two.
+        It shares that mapping with
+        :func:`midas_calibrate_v2.compat.to_integrate.spec_from_calibration_result`.
 
-        R/eta binning is not part of a calibration, so pass it here or set it
-        on the returned spec.
+        Parameters
+        ----------
+        RMin, RMax, RBinSize, EtaMin, EtaMax, EtaBinSize :
+            Integration binning; not part of a calibration, so pass it here or
+            set it on the returned spec.
+        RhoD : float, optional
+            Override the recorded distortion radius (um).
+        residual_corr_map : str, optional
+            Path of the residual map to apply.  ``None`` uses the calibration's
+            own if that file exists; ``""`` applies none.
+
+        Intensity corrections (``SolidAngleCorrection``,
+        ``PolarizationCorrection``) are integration choices and stay off unless
+        set on the returned spec.
         """
-        try:
-            import torch
-            from midas_integrate_v2 import IntegrationSpec
-        except ImportError as exc:  # pragma: no cover - optional dependency
-            raise ImportError(
-                "to_integration_spec() needs midas-integrate-v2 (and torch). "
-                "Install with `pip install midas-integrate-v2`."
-            ) from exc
+        from ..compat.to_integrate import geometry_spec_from_result
 
-        def _t(v):
-            return torch.as_tensor(float(v), dtype=torch.float64)
-
-        kw = dict(
-            NrPixelsY=int(self.NrPixelsY),
-            NrPixelsZ=int(self.NrPixelsZ),
-            pxY=float(self.pxY),
-            pxZ=float(self.pxZ or self.pxY),
-            Lsd=_t(self.Lsd),
-            BC_y=_t(self.BC_y),
-            BC_z=_t(self.BC_z),
-            tx=_t(self.tx), ty=_t(self.ty), tz=_t(self.tz),
-            Wavelength=_t(self.wavelength_A),
-            RMin=float(RMin), RMax=float(RMax), RBinSize=float(RBinSize),
-            EtaMin=float(EtaMin), EtaMax=float(EtaMax),
-            EtaBinSize=float(EtaBinSize),
-        )
+        rcm = residual_corr_map
+        if rcm is None:
+            rcm = self.residual_corr_bin_path or ""
+            if rcm and not Path(rcm).is_file():
+                warnings.warn(
+                    f"residual correction map {rcm} does not exist; the spec is "
+                    "built WITHOUT it. Pass residual_corr_map= with its current "
+                    "location.", UserWarning, stacklevel=2)
+                rcm = ""
+        spec = geometry_spec_from_result(self, residual_corr_map=rcm)
+        spec.RMin, spec.RMax = float(RMin), float(RMax)
+        spec.RBinSize = float(RBinSize)
+        spec.EtaMin, spec.EtaMax = float(EtaMin), float(EtaMax)
+        spec.EtaBinSize = float(EtaBinSize)
         if RhoD is not None:
-            kw["RhoD"] = float(RhoD)
-        kw.update({k: _t(v) for k, v in (self.distortion or {}).items()})
-        return IntegrationSpec(**kw)
+            spec.RhoD = float(RhoD)
+        return spec
 
 
 # ============================================================ entry point
@@ -982,6 +987,10 @@ def calibrate(
             print(per_phase_summary(_r, cr.fits_final.phase_idx,
                                     cr.fits_final.phase_names), flush=True)
 
+    # The distortion radius the fit used (um); see AutoCalibrationResult.rho_d_um.
+    _fits = cr.fits_final
+    rho_d_um = float(_fits.rho_d) if _fits is not None else float(v1.RhoD)
+
     # 4. Persist summary JSON.
     if output_dir is not None:
         import json
@@ -1000,6 +1009,8 @@ def calibrate(
             "BC_y_px": float(u["BC_y"]), "BC_z_px": float(u["BC_z"]),
             "tx_deg": float(u.get("tx", 0.0)),
             "ty_deg": float(u["ty"]), "tz_deg": float(u["tz"]),
+            "RhoD_um": rho_d_um,
+            "im_trans": [int(v) for v in im_trans],
             "distortion": {n: float(u[n]) for n in
                             ("iso_R2","iso_R4","iso_R6",
                              "a1","phi1","a2","phi2","a3","phi3",
@@ -1030,6 +1041,7 @@ def calibrate(
                       "a4","phi4","a5","phi5","a6","phi6") if n in u},
         pxY=pxY, pxZ=pxZ, NrPixelsY=NY, NrPixelsZ=NZ,
         wavelength_A=wavelength, im_trans=tuple(im_trans),
+        rho_d_um=rho_d_um,
         post_residual_strain_uE=cr.post_residual_strain_uE,
         post_residual_strain_median_uE=(
             cr.post_residual_strain_median_uE
