@@ -56,9 +56,6 @@ build-dir = "build/{wheel_tag}"
 # and so downstream packages can find it via midas_tomo.c_src_dir().
 sdist.include = ["c_src/*.c", "c_src/*.h", "c_src/*.cu", "c_src/FORK.txt"]
 
-[tool.scikit-build.cmake.define]
-SKBUILD_PROJECT_VERSION = "{project.version}"
-
 [tool.pytest.ini_options]
 markers = [
     "slow: full reconstructions on larger phantoms",

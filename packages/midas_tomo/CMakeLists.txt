@@ -103,10 +103,16 @@ endif()
 
 # ------------------------------------------------- generated midas_version.h
 # The legacy MIDAS build derives this from git. For the pip package we bake in
-# the package version, overridable at cmake-invoke time.
-set(MIDAS_PIP_VERSION "${SKBUILD_PROJECT_VERSION}" CACHE STRING
-    "Version string baked into MIDAS_TOMO at build time")
-if(NOT MIDAS_PIP_VERSION)
+# the package version (scikit-build-core sets SKBUILD_PROJECT_VERSION),
+# overridable at cmake-invoke time. A normal variable, not a cached one: the
+# build directory is reused, and a cached value would outlive a version bump.
+set(MIDAS_TOMO_VERSION_OVERRIDE "" CACHE STRING
+    "Version string baked into MIDAS_TOMO instead of the package version")
+if(MIDAS_TOMO_VERSION_OVERRIDE)
+  set(MIDAS_PIP_VERSION "${MIDAS_TOMO_VERSION_OVERRIDE}")
+elseif(SKBUILD_PROJECT_VERSION)
+  set(MIDAS_PIP_VERSION "${SKBUILD_PROJECT_VERSION}")
+else()
   set(MIDAS_PIP_VERSION "pip-build")
 endif()
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/midas_version.h"
@@ -162,6 +168,15 @@ else()
     "apply the legacy -O3 flags. The build may fail to link (Cnvlvnt) and "
     "will not be bit-comparable to the reference output.")
 endif()
+
+# ------------------------------------------------------------- install rpath
+# The engine links HDF5, OpenMP and FFTW from wherever they were found, often a
+# conda environment the system loader does not search. CMake drops the build
+# tree's rpath on install, which (unless an activated environment's LDFLAGS
+# happened to add one) left an engine that could not start
+# ("Library not loaded: @rpath/libhdf5 ... no LC_RPATH's found"). Keep the
+# directories of the linked libraries. Must precede the targets.
+set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 
 # ---------------------------------------------------------------- CPU target
 add_executable(MIDAS_TOMO ${TOMO_SOURCES})

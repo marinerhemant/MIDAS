@@ -111,11 +111,11 @@ def why_unavailable(*, gpu: bool = False) -> str:
             )
         return f"Neither {GPU_BINARY} nor {CPU_BINARY} was built. {why_unavailable()}"
     return (
-        f"{CPU_BINARY} was not built at install time. It needs a C compiler, "
-        f"FFTW3f, HDF5 and OpenMP. Install the missing pieces — e.g. "
-        f"`conda install -c conda-forge fftw hdf5` (plus `brew install libomp` "
-        f"on macOS) — then `pip install --force-reinstall --no-binary :all: "
-        f"midas-tomo`. Expected location: {binary_path()}"
+        f"{CPU_BINARY} was not built at install time. It needs a C and C++ "
+        f"compiler and OpenMP (on macOS `brew install libomp` or "
+        f"`conda install -c conda-forge llvm-openmp`); FFTW and HDF5 are "
+        f"optional. Then `pip install --force-reinstall --no-deps --no-binary "
+        f":all: midas-tomo`. Expected location: {binary_path()}"
     )
 
 
@@ -132,6 +132,18 @@ def _usage_text(*, gpu: bool = False) -> str:
     except (OSError, subprocess.SubprocessError):
         return ""
     return (proc.stdout or "") + (proc.stderr or "")
+
+
+def _start_failure(*, gpu: bool = False) -> str:
+    """Why an installed binary cannot start, or ``""`` if it prints its usage."""
+    text = _usage_text(gpu=gpu)
+    if "Usage" in text:
+        return ""
+    return (
+        f"{binary_path(gpu=gpu)} is installed but does not start: "
+        f"{text.strip()[-400:] or 'no output'}\nRebuild it with `pip install "
+        f"--force-reinstall --no-deps --no-binary :all: midas-tomo`."
+    )
 
 
 def supports_deterministic(*, gpu: bool = False) -> bool:
@@ -254,6 +266,13 @@ def run_binary(
     elif fftw_bridge:
         raise ValueError("fftw_bridge only applies to the GPU path (gpu=True)")
 
+    if fft_engine_key is not None or deterministic:
+        # "does not support the flag" would be the wrong complaint about a
+        # binary that cannot start at all
+        problem = _start_failure(gpu=use_gpu)
+        if problem:
+            raise TomoBackendUnavailableError(problem)
+
     if fft_engine_key is not None:
         if "--fft-engine" not in _usage_text(gpu=use_gpu):
             raise TomoBackendUnavailableError(
@@ -276,7 +295,20 @@ def run_binary(
             )
         cmd.append("--deterministic")
 
-    return subprocess.run(
-        cmd, cwd=None if cwd is None else str(cwd),
-        check=check, capture_output=capture_output, text=True,
-    )
+    try:
+        proc = subprocess.run(
+            cmd, cwd=None if cwd is None else str(cwd),
+            check=check, capture_output=capture_output, text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        problem = _start_failure(gpu=use_gpu)
+        if problem:
+            raise TomoBackendUnavailableError(problem) from exc
+        raise
+    if proc.returncode != 0:            # only reachable with check=False
+        # a failed run is the caller's to inspect; a binary that never started
+        # is not a run
+        problem = _start_failure(gpu=use_gpu)
+        if problem:
+            raise TomoBackendUnavailableError(problem)
+    return proc

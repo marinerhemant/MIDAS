@@ -154,33 +154,39 @@ def test_unknown_backend_rejected():
 
 @pytest.mark.skipif(not backend_c.available(), reason="needs the CLI binary too")
 def test_library_is_faster_than_subprocess(dataset, tmp_path, capsys):
-    """Report the speedup. Informational -- asserts only that it is not slower.
+    """Report the speedup; fail only if the library path is grossly slower.
 
-    A hard threshold would be flaky on a loaded machine, and the point of the
-    in-process path is avoiding disk staging, which this small phantom barely
-    exercises.
+    The in-process path exists to avoid disk staging, which this small phantom
+    barely exercises, so the bound is loose: the library's fastest call may be
+    up to 1.5 times the subprocess's fastest. It is a guard against a gross
+    regression, not a check that the library is faster. Each backend is judged
+    by its FASTEST of several calls, with the two interleaved: timing one block after
+    the other and comparing means let a single stall of a shared CI runner
+    decide the result (observed: 288 ms against 135 ms on a runner type where
+    both usually take under 10 ms).
     """
     import time
 
     _, sino, angles = dataset
-    for be in ("library", "subprocess"):   # warm both paths
+    backends = ("library", "subprocess")
+    for be in backends:   # warm both paths
         run_tomo_from_sinos(sino, tmp_path / f"warm_{be}", angles, n_cpus=2,
                             backend=be, do_cleanup=False)
 
-    timings = {}
-    for be in ("library", "subprocess"):
-        wd = tmp_path / f"bench_{be}"
-        t0 = time.perf_counter()
-        for _ in range(5):
-            run_tomo_from_sinos(sino, wd, angles, n_cpus=2, backend=be,
-                                do_cleanup=False)
-        timings[be] = (time.perf_counter() - t0) / 5
+    timings = {be: [] for be in backends}
+    for i in range(9):
+        for be in (backends if i % 2 == 0 else backends[::-1]):
+            t0 = time.perf_counter()
+            run_tomo_from_sinos(sino, tmp_path / f"bench_{be}", angles, n_cpus=2,
+                                backend=be, do_cleanup=False)
+            timings[be].append(time.perf_counter() - t0)
+    best = {be: min(v) for be, v in timings.items()}
 
     with capsys.disabled():
-        print(f"\n  library    {timings['library']*1000:7.2f} ms/call")
-        print(f"  subprocess {timings['subprocess']*1000:7.2f} ms/call")
-        print(f"  speedup    {timings['subprocess']/timings['library']:7.2f}x")
-    assert timings["library"] <= timings["subprocess"] * 1.5
+        print(f"\n  library    {best['library']*1000:7.2f} ms/call (best of 9)")
+        print(f"  subprocess {best['subprocess']*1000:7.2f} ms/call (best of 9)")
+        print(f"  speedup    {best['subprocess']/best['library']:7.2f}x")
+    assert best["library"] <= best["subprocess"] * 1.5
 
 
 def test_default_planner_is_not_reproducible_run_to_run(dataset, tmp_path):

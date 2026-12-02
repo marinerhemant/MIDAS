@@ -117,7 +117,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.deterministic and not backend_c.supports_deterministic(gpu=args.gpu):
         print(
-            "--deterministic is not supported by the installed binary. It would "
+            backend_c._start_failure(gpu=args.gpu)
+            or "--deterministic is not supported by the installed binary. It would "
             "be ignored silently, so refusing rather than pretending.",
             file=sys.stderr,
         )
