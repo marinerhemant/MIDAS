@@ -142,14 +142,21 @@ def _one_ray_at_a_time(q, geom, **kw):
 
 
 @pytest.mark.parametrize("name,geom", GEOMS + [("high-order distortion", _geom_p(4, 1e-3))])
-def test_nan_mode_equals_one_ray_at_a_time_exactly(name, geom):
+def test_nan_mode_equals_one_ray_at_a_time(name, geom):
     """Each ray stops at the step a single-ray call stops at, so the batch result is the
-    single-ray result bit for bit -- including the rays that diverge (NaN either way)."""
+    single-ray result: the same rays come back NaN (divergent or backward), and the rest agree
+    to floating-point rounding. Not asserted bit for bit: torch may evaluate the trig in the
+    forward map with vectorised kernels for a batch and scalar code for one element, which on
+    some platforms (x86 Linux CI) differs in the last bits; 1e-6 px is 1000x below tol_px."""
     q = _rays_to_60_deg()
     r, c = qlab_to_pixel(q, geom, device="cpu", dtype=torch.float64, on_nonconvergence="nan")
     ref = _one_ray_at_a_time(q, geom)
-    assert np.array_equal(r.numpy(), ref[:, 0], equal_nan=True), name
-    assert np.array_equal(c.numpy(), ref[:, 1], equal_nan=True), name
+    r, c = r.numpy(), c.numpy()
+    assert np.array_equal(np.isnan(r), np.isnan(ref[:, 0])), name
+    assert np.array_equal(np.isnan(c), np.isnan(ref[:, 1])), name
+    ok = ~np.isnan(r)
+    assert np.allclose(r[ok], ref[ok, 0], rtol=0, atol=1e-6), name
+    assert np.allclose(c[ok], ref[ok, 1], rtol=0, atol=1e-6), name
 
 
 def test_nan_mode_isolates_divergent_rays_that_make_the_batch_raise():
