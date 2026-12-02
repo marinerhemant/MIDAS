@@ -64,3 +64,36 @@ def test_fbp_is_registered_to_the_scan_axis(tmp_path, n_scans):
         cy = (win * ax[None, :]).sum() / tot
         assert abs(cx - tx) < 0.35, f"x off by {cx - tx:+.2f} at target {(tx, ty)}"
         assert abs(cy - ty) < 0.35, f"y off by {cy - ty:+.2f} at target {(tx, ty)}"
+
+
+@pytest.mark.parametrize("extra_pad", [0, 1])
+@pytest.mark.parametrize("n_scans", [31, 33, 49, 63, 65])
+def test_fbp_is_sharp_for_odd_scan_counts(tmp_path, n_scans, extra_pad):
+    """Registration (the centroid) cannot see a misplaced rotation axis: a
+    point reconstructed about the wrong column spreads into a ring with the
+    same centroid. Compare the peak with the engine's best shift."""
+    from midas_tomo import run_tomo_from_sinos
+
+    half = (n_scans - 1) // 2
+    ax = np.arange(n_scans, dtype=float) - half
+    omegas = np.linspace(-180.0, 180.0, 4 * n_scans, endpoint=False)
+    m = np.zeros((n_scans, n_scans), bool)
+    ix, iy = half + n_scans // 5, half - n_scans // 7
+    m[ix - 1:ix + 2, iy - 1:iy + 2] = True
+    sino = _project(m, ax, omegas, n_scans)
+
+    rec = fbp_recon_per_grain(
+        sino[None], omegas[None], np.array([omegas.size], dtype=np.int32),
+        n_scans, tmp_path / "pf", num_cpus=1, use_gpu=False, extra_pad=extra_pad)[0]
+    peaks = [float(run_tomo_from_sinos(
+        sino.astype(np.float32), tmp_path / f"s{k}", omegas, shifts=s, filter_nr=2,
+        do_log=False, extra_pad=bool(extra_pad), backend="auto")[0, 0].max())
+        for k, s in enumerate((-0.5, 0.0, 0.5, 1.0, 1.5))]
+    assert rec.max() > 0.97 * max(peaks), (rec.max(), peaks)
+    # and still registered
+    k = np.unravel_index(np.argmax(rec), rec.shape)
+    sl = (slice(max(k[0] - 3, 0), k[0] + 4), slice(max(k[1] - 3, 0), k[1] + 4))
+    win = np.clip(rec[sl], 0, None)
+    cx = (win * ax[sl[0], None]).sum() / win.sum()
+    cy = (win * ax[None, sl[1]]).sum() / win.sum()
+    assert abs(cx - ax[ix]) < 0.35 and abs(cy - ax[iy]) < 0.35, (cx - ax[ix], cy - ax[iy])

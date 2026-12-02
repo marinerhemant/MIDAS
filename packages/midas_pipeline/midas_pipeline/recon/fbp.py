@@ -134,8 +134,19 @@ def fbp_recon(
     workingdir = Path(workingdir)
     workingdir.mkdir(parents=True, exist_ok=True)
 
+    # The scan axis is column (nScans - 1) / 2. At shift 0 the engine takes it
+    # to be column ceil(nScans / 2): for an ODD scan count that is one column
+    # off, which blurs every feature (a point's peak falls to about 2/3) while
+    # leaving its centroid in place. One repeated edge column in front makes
+    # the width even with the axis exactly where the engine puts it. For an
+    # even count the two differ by half a column, which the engine does not
+    # resolve; it is left as it was.
+    sinograms = np.asarray(sinograms, dtype=np.float32)
+    if sinograms.shape[-1] % 2 == 1:
+        sinograms = np.concatenate([sinograms[..., :1], sinograms], axis=-1)
+
     recon_arr = run_tomo_from_sinos(
-        np.asarray(sinograms, dtype=np.float32),
+        sinograms,
         str(workingdir),
         np.asarray(thetas, dtype=np.float64),
         shifts=0.0,
