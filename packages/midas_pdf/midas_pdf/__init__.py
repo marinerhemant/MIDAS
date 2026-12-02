@@ -50,7 +50,7 @@ from .ms import (
 from .ms_transport import slab_transport_ms
 from .multiple_scattering import lumped_background, polynomial_basis
 from .structure import build_pair_list, pdffit_gr, refine_structure
-from .normalize import faber_ziman_S
+from .normalize import faber_ziman_S, high_q_scale
 from .pipeline import i_of_q_to_Gr
 from .refine import RefineResult, refine_normalization
 from .validate import (
@@ -65,6 +65,7 @@ __all__ = [
     # core
     "Composition",
     "faber_ziman_S",
+    "high_q_scale",
     "i_of_q_to_Gr",
     "fourier_sine_transform",
     "G_of_r",
