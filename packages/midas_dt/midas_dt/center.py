@@ -28,16 +28,30 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .conventions import axis_to_shift
 from .sinogram import SinogramStack
 
 __all__ = ["CentreResult", "centre_of_mass_shift", "find_centre"]
 
 log = logging.getLogger(__name__)
 
+#: A centre-of-mass trace is accepted as well described when its residual is
+#: below this many translations AND the sample stays away from both ends.
+_COM_RMS_ABS = 0.25
+#: "Away from the ends": mean intensity at the first and last translation, as a
+#: fraction of the peak of the mean profile.
+_COM_EDGE_MAX = 0.1
+
 
 @dataclass
 class CentreResult:
-    """Estimated rotation-axis offset, in detector pixels."""
+    """Estimated rotation axis, as the engine ``shift`` that reconstructs it.
+
+    ``shift`` goes straight into :func:`~midas_dt.recon.reconstruct`.  The axis
+    column itself is ``shift_to_axis(shift, n_translations)``.  Releases up to
+    0.9.0 returned ``axis - (n - 1) / 2`` here, which has the opposite sign to
+    what the engine expects.
+    """
 
     shift: float
     method: str
@@ -59,8 +73,8 @@ def centre_of_mass_shift(
 
         com(omega) = c + A.cos(omega) + B.sin(omega)
 
-    so a linear least-squares fit of that model gives ``c``, and the offset is
-    ``c`` relative to the detector centre. One pass, no reconstruction.
+    so a linear least-squares fit of that model gives ``c``, the axis column,
+    returned as the engine shift. One pass, no reconstruction.
 
     Parameters
     ----------
@@ -73,26 +87,39 @@ def centre_of_mass_shift(
         Projections whose total falls at or below this are dropped — their
         centre of mass is undefined.
 
+    A sample whose centre of mass lies on the axis has a flat trace, so the fit
+    cannot be judged by how much of the variation it explains. It is also
+    accepted when the residual is under a quarter of a translation and little
+    intensity reaches the first and last translations (so subtract the air
+    scatter first).
+
     Notes
     -----
     Assumes the sample lies wholly within the field of view. A truncated
     sample biases the centre of mass toward the detector centre and therefore
-    biases this estimate toward zero. :func:`find_centre` cross-checks against
+    biases this estimate toward the middle of the scan. :func:`find_centre` cross-checks against
     the sweep for exactly that reason.
     """
     inten = stack.intensity
     if bins is None:
-        totals = inten.reshape(stack.n_bins, -1).sum(axis=1)
-        k = max(1, min(8, stack.n_bins))
-        bins = np.argsort(totals)[-k:]
+        flat = inten.reshape(stack.n_bins, -1)
+        usable = np.flatnonzero(np.isfinite(flat).all(axis=1))
+        if usable.size == 0:
+            return CentreResult(axis_to_shift((stack.n_translations - 1) / 2.0,
+                                              stack.n_translations),
+                                "com", False, {"reason": "no finite sinogram bin"})
+        totals = flat[usable].sum(axis=1)
+        k = max(1, min(8, usable.size))
+        bins = usable[np.argsort(totals)[-k:]]
     sino = inten[np.asarray(bins)].sum(axis=0)          # (n_omega, n_trans)
 
-    x = np.arange(sino.shape[1], dtype=np.float64)
-    centre = (sino.shape[1] - 1) / 2.0
+    n_t = sino.shape[1]
+    x = np.arange(n_t, dtype=np.float64)
+    centred = axis_to_shift((n_t - 1) / 2.0, n_t)
     weight = sino.sum(axis=1)
     good = weight > min_signal
     if good.sum() < 4:
-        return CentreResult(0.0, "com", False,
+        return CentreResult(centred, "com", False,
                             {"reason": "too few projections with signal",
                              "n_good": int(good.sum())})
 
@@ -107,18 +134,28 @@ def centre_of_mass_shift(
     rms = float(np.sqrt(np.mean((com - fit) ** 2)))
     spread = float(np.std(com))
 
-    # If the residual is comparable to the signal the model did not describe
-    # the data, and c is not meaningful.
-    well = bool(rank == 3 and spread > 0 and rms < 0.5 * spread)
-    shift = float(c - centre)
+    # Either the sinusoid explains the variation of the centre of mass, or there
+    # is next to no variation to explain (a sample centred on the axis): then the
+    # residual is small in translations and the object ends inside the scan. The
+    # second test excludes a flat background or a sample overhanging the scan,
+    # whose centre of mass is also flat but sits in the middle of the detector.
+    profile = sino[good].mean(axis=0)
+    peak = float(profile.max())
+    edge = float(max(abs(profile[0]), abs(profile[-1])) / peak) if peak > 0 else np.inf
+    explained = spread > 0 and rms < 0.5 * spread
+    flat_inside = rms < _COM_RMS_ABS and edge < _COM_EDGE_MAX
+    well = bool(rank == 3 and (explained or flat_inside))
+    shift = float(axis_to_shift(c, n_t))
     if not well:
         log.warning(
             "centre-of-mass fit is poor (rms %.3f vs spread %.3f): the sample "
             "may be truncated, or the chosen bins may carry no signal", rms, spread
         )
     return CentreResult(shift, "com", well,
-                        {"c": float(c), "A": float(A), "B": float(B),
+                        {"c": float(c), "axis_column": float(c),
+                         "A": float(A), "B": float(B),
                          "rms": rms, "com_spread": spread,
+                         "edge_fraction": edge,
                          "n_projections": int(good.sum())})
 
 
@@ -184,7 +221,9 @@ def _sweep(stack: SinogramStack, *, centre: float, half_width: float,
 
     # One bright bin is enough to score sharpness, and keeps the sweep cheap.
     totals = stack.intensity.reshape(stack.n_bins, -1).sum(axis=1)
-    best_bin = int(np.argmax(totals))
+    if not np.isfinite(totals).any():
+        raise ValueError("no finite sinogram bin to find the axis from")
+    best_bin = int(np.nanargmax(totals))
     sino = stack.intensity[best_bin][np.newaxis]
 
     with tempfile.TemporaryDirectory(prefix="midas_dt_centre_") as tmp:

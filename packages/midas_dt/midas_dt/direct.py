@@ -55,7 +55,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .branches import BranchResult
-from .conventions import FIT_OUTPUT_NAMES, fit_output_index
+from .conventions import FIT_OUTPUT_NAMES, fit_output_index, shift_to_axis
 from .sinogram import SinogramStack
 
 __all__ = [
@@ -90,7 +90,7 @@ def _torch():
 
 # --------------------------------------------------------------- projector
 def projection_matrix(size: int, angles_deg, n_det: int, *,
-                      dtype=None, device=None):
+                      axis_column=None, dtype=None, device=None):
     """Sparse Radon operator: ``(n_angles * n_det, size * size)``.
 
     One matrix, applied to every R bin, because the line integral is the same
@@ -102,6 +102,9 @@ def projection_matrix(size: int, angles_deg, n_det: int, *,
     ``midas_tomo``'s phantom projector. Not ``x cos + y sin``: the two differ
     by a transpose of the image, which is a mistake that reconstructs to
     something that looks fine and correlates ~0 with the truth.
+
+    The image's centre ``(size - 1) / 2`` is the rotation axis.  It projects to
+    detector column ``axis_column`` (default: the middle, ``(n_det - 1) / 2``).
 
     Intensity is splatted linearly into the two neighbouring detector bins.
     Nearest-neighbour splatting aliases badly enough to cap the achievable
@@ -126,7 +129,7 @@ def projection_matrix(size: int, angles_deg, n_det: int, *,
     th = torch.deg2rad(ang)
     # (n_ang, n_vox) detector coordinate of every voxel at every angle
     t = x[None, :] * torch.sin(th)[:, None] + y[None, :] * torch.cos(th)[:, None]
-    t = t + (n_det - 1) / 2.0
+    t = t + ((n_det - 1) / 2.0 if axis_column is None else float(axis_column))
 
     lo = torch.floor(t)
     frac = t - lo
@@ -257,6 +260,10 @@ class DirectResult:
     residual_rel: float
     sigma: dict[str, np.ndarray] = field(default_factory=dict)
     history: list = field(default_factory=list)
+    #: Axis shift and attenuation factors the solve used; :func:`laplace_sigma`
+    #: rebuilds the same operator from them.
+    shift: float | None = None
+    attenuation: object = None
 
     def as_branch_result(self) -> BranchResult:
         """Adapt to :class:`~midas_dt.branches.BranchResult` so ``compare()``
@@ -299,6 +306,7 @@ def run_direct(
     mask_threshold: float | None = None,
     weighted: bool = True,
     attenuation=None,
+    shift: float | None = None,
     device=None,
     dtype=None,
     log_every: int = 0,
@@ -334,6 +342,12 @@ def run_direct(
         approximate rotation-averaged correction, because they reconstruct
         before they know about it.
 
+    shift : float, optional
+        Rotation axis, in the same convention as
+        :func:`~midas_dt.recon.reconstruct` (what
+        :func:`~midas_dt.center.find_centre` returns).  ``None``: midway
+        through the translations.
+
     Returns
     -------
     DirectResult
@@ -350,8 +364,9 @@ def run_direct(
 
     # Collapse eta, exactly as Branch B does before fitting, so the two are
     # fitting the same 1-D lineout and any difference is the method.
-    inten = stack.intensity.reshape(n_eta, n_r, n_omega, n_trans).sum(axis=0)
-    var = stack.variance.reshape(n_eta, n_r, n_omega, n_trans).sum(axis=0)
+    inten, var, radii_np = _covered_lineouts(stack)
+    n_r = radii_np.size
+    axis_column = None if shift is None else shift_to_axis(shift, n_trans)
 
     data = torch.as_tensor(inten, dtype=dtype, device=device).reshape(n_r, -1)
     if weighted:
@@ -361,21 +376,21 @@ def run_direct(
     else:
         w = torch.ones_like(data)
 
-    radii = torch.as_tensor(
-        np.linspace(ch.r_min, ch.r_max, n_r), dtype=dtype, device=device)
+    radii = torch.as_tensor(radii_np, dtype=dtype, device=device)
     if attenuation is None:
         A = projection_matrix(size, stack.omega_deg, n_trans,
+                              axis_column=axis_column,
                               dtype=dtype, device=device)
     else:
         from .absorption import attenuated_projection_matrix
         A = attenuated_projection_matrix(
             size, stack.omega_deg, n_trans, attenuation,
-            dtype=dtype, device=device)
+            axis_column=axis_column, dtype=dtype, device=device)
         log.info("direct: solving with self-absorption in the forward operator "
                  "(mean factor %.4f)", float(np.mean(attenuation)))
 
     amp0, cen0, sig0, bg0, active, amp_scale = _seed(
-        stack, size, n_r, seed_from, mask_threshold, dtype, device)
+        stack, inten, radii_np, size, seed_from, mask_threshold, dtype, device)
     sc = Scales(amp=amp_scale, r_min=float(ch.r_min), r_max=float(ch.r_max))
     n_active = int(active.sum())
     if n_active == 0:
@@ -419,10 +434,26 @@ def run_direct(
         converged=bool(info.get("loss") is not None), channel=ch,
         limits=stack.limits, residual_rel=residual_rel,
         history=list(info.get("history", [])),
+        shift=shift, attenuation=attenuation,
     )
 
 
-def _seed(stack, size, n_r, seed_from, mask_threshold, dtype, device):
+def _covered_lineouts(stack):
+    """Eta-collapsed ``(intensity, variance, radii)`` restricted to covered radii."""
+    inten, var = stack.lineout_sinograms()
+    covered = np.isfinite(inten).all(axis=(1, 2))
+    partial = np.isfinite(inten).any(axis=(1, 2)) & ~covered
+    if partial.any():
+        raise ValueError(
+            f"{int(partial.sum())} radial bins are non-finite in only some "
+            "projections: a bad frame or an unmasked bad pixel")
+    if covered.sum() < 5:
+        raise ValueError(
+            f"only {int(covered.sum())} radial bins are on the detector")
+    return inten[covered], var[covered], stack.channel.radii()[covered]
+
+
+def _seed(stack, cube, radii, size, seed_from, mask_threshold, dtype, device):
     """Initial parameters and the active mask.
 
     From a Branch B result when given one, else from the data's own moments.
@@ -446,10 +477,8 @@ def _seed(stack, size, n_r, seed_from, mask_threshold, dtype, device):
         # Moments of the summed projections: crude and isotropic, but it puts
         # the centre in the right part of the window and -- critically -- the
         # amplitude on the right SCALE.
-        cube = stack.intensity.reshape(
-            stack.bin_shape[0], n_r, *stack.intensity.shape[1:]).sum(axis=0)
         lineout = cube.sum(axis=(1, 2))
-        r = np.linspace(ch.r_min, ch.r_max, n_r)
+        r = radii
         tot = float(lineout.sum())
         c0 = float((r * lineout).sum() / tot) if tot > 0 else float(r.mean())
         s0 = 0.05 * (ch.r_max - ch.r_min)
@@ -609,16 +638,24 @@ def laplace_sigma(
     _, n_omega, n_trans = stack.intensity.shape
     size = int(size or n_trans)
 
-    inten = stack.intensity.reshape(n_eta, n_r, n_omega, n_trans).sum(axis=0)
-    var = stack.variance.reshape(n_eta, n_r, n_omega, n_trans).sum(axis=0)
+    inten, var, radii_np = _covered_lineouts(stack)
+    n_r = radii_np.size
     data = torch.as_tensor(inten, dtype=dtype, device=device).reshape(n_r, -1)
     w = 1.0 / torch.clamp(
         torch.as_tensor(var, dtype=dtype, device=device).reshape(n_r, -1),
         min=1e-12)
-    radii = torch.as_tensor(np.linspace(ch.r_min, ch.r_max, n_r),
-                            dtype=dtype, device=device)
-    A = projection_matrix(size, stack.omega_deg, n_trans,
-                          dtype=dtype, device=device)
+    radii = torch.as_tensor(radii_np, dtype=dtype, device=device)
+    # The same operator the solve used: same axis, same attenuation.
+    axis_column = (None if result.shift is None
+                   else shift_to_axis(result.shift, n_trans))
+    if result.attenuation is None:
+        A = projection_matrix(size, stack.omega_deg, n_trans,
+                              axis_column=axis_column, dtype=dtype, device=device)
+    else:
+        from .absorption import attenuated_projection_matrix
+        A = attenuated_projection_matrix(
+            size, stack.omega_deg, n_trans, result.attenuation,
+            axis_column=axis_column, dtype=dtype, device=device)
 
     names = ("MaxInt", "RMEAN", "SigmaG", "BGFit")
     _amp_live = np.asarray(result.maps["MaxInt"], dtype=np.float64)

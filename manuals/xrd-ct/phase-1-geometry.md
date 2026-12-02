@@ -92,6 +92,12 @@ q̂_lab = (−sin θ,  cos θ cos η,  cos θ sin η)
 n̂_s   = R_z(ω)ᵀ q̂_lab        ⇒        n̂_s · ẑ = cos θ sin η
 ```
 
+**This `η` is not the integrator's.** Here `η = 0` is along **+y** (horizontal). `midas_integrate_v2`, `Channel` and
+`ReducedFrame` measure `η` from **+z** (vertical): `η_here = η_integrator + 90°`. Feeding integrator azimuths into
+`fibre_cos_theta` or `fit_tensor_strain` exchanges the in-plane and rotation-axis directions with no error. Pass
+`eta_convention="midas"` (added 2026-12-01; without it the old behaviour is kept and a warning raised). **Any earlier
+texture or tensor-strain result should be checked for which `η` it was given.**
+
 **That last expression has no ω dependence**, and it is the foundation of the uniaxial texture
 model in phase 4 — and of a withdrawn inference. A fibre about the rotation axis produces an
 azimuthal pattern that is *static in ω*, so "static in ω therefore instrumental" is **wrong**.

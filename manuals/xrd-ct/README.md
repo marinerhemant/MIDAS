@@ -216,6 +216,11 @@ deliverable and texture was bounded near zero.
 * Provisional results are **labelled provisional in the text that leaves the session**, not
   only in the working notes.
 
+## PDF tomography
+
+A pair distribution function per voxel (total-scattering tomography) is `midas_dt.pdfct`:
+`packages/midas_dt/PDFCT.md`. It is checked on synthetic data only, and this runbook does not cover it.
+
 ## Sibling doc sets
 
 `manuals/ff-hedm/` (far-field HEDM, skill `ff-hedm`), `manuals/nf-hedm/` (near-field, skill

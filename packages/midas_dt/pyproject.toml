@@ -91,11 +91,32 @@ texture = [
     "scipy>=1.15",
     "numpy>=2.0",
 ]
+# PDF computed tomography (midas_dt.pdfct): a G(r) per voxel. The floors are for
+# functions, not features:
+#   * midas-pdf>=0.4.1          batched Faber-Ziman, high_q_scale
+#   * midas-integrate-v2>=0.9.2 HardBinGeometry.from_spec_q (Q binning), the
+#                               non-uniform / batched sine transform
+#   * midas-calibrate-v2>=0.26.1 spec_from_calibration_json carrying RhoD and the
+#                               image transform
+pdf = [
+    "midas-pdf>=0.4.1",
+    "midas-integrate-v2>=0.9.2",
+    "midas-calibrate-v2>=0.26.1",
+    "h5py>=3.0",
+    "tifffile>=2023.1",
+    "matplotlib>=3.6",
+]
 # Everything optional. midas-peakfit and midas-stress were listed here until
 # 2026-08-14 and are NOT imported anywhere in this package -- peakfit.py names
 # midas_peakfit in its docstring as the design it mirrors, but fits with
 # scipy.optimize directly. Dropped rather than carried as dead weight.
 full = [
+    "midas-pdf>=0.4.1",
+    "midas-integrate-v2>=0.9.2",
+    "midas-calibrate-v2>=0.26.1",
+    "h5py>=3.0",
+    "tifffile>=2023.1",
+    "matplotlib>=3.6",
     "midas-invert>=0.1.1",
     "midas-stress>=0.14.0",
     "midas-hkls>=0.7.3",
@@ -105,6 +126,7 @@ full = [
 
 [project.scripts]
 midas-dt = "midas_dt.cli:main"
+midas-dt-pdf = "midas_dt.pdfct.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/marinerhemant/MIDAS"

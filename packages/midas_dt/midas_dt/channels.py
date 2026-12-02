@@ -122,11 +122,23 @@ class Channel:
     def radii(self) -> "np.ndarray":
         """Bin-centre radii, in pixels, matching what the integrator returns.
 
+        The integrator assigns a pixel to bin ``floor((R - r_min) / r_bin)``,
+        so bin ``i`` is centred at ``r_min + (i + 0.5) * r_bin``.  When the
+        window is not an exact multiple of ``r_bin`` the last bin extends past
+        ``r_max``, and its centre follows the same rule.
+
         Use this rather than building the axis by hand: it cannot drift from
-        :attr:`n_r`, and getting the length wrong misassigns every d-spacing.
+        :attr:`n_r`.  Releases up to 0.9.0 returned
+        ``linspace(r_min, r_max, n_r)``, which stretches the axis: a peak's
+        offset from the window centre was overstated by ``1 / (n_r - 1)``.
         """
         import numpy as np
-        return np.linspace(self.r_min, self.r_max, self.n_r)
+        return self.r_min + (np.arange(self.n_r) + 0.5) * self.r_bin
+
+    def eta_centres(self) -> "np.ndarray":
+        """Bin-centre azimuths, in degrees (MIDAS convention: 0 along +z)."""
+        import numpy as np
+        return self.eta_min + (np.arange(self.n_eta) + 0.5) * self.eta_bin
 
     @property
     def n_sinograms(self) -> int:

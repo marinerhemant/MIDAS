@@ -92,10 +92,11 @@ def test_outgoing_leg_is_downstream_not_upstream():
     mu = np.zeros((n, n))
     mu[:, 8:16] = 0.1                      # a slab, so entry/exit are clear
     f = attenuation_factors(mu, np.array([0.0]))[0]
-    # Beam runs along rows at omega=0; the first row inside the slab is the
-    # entry face for that column.
-    entry = f[0, 12]
-    assert entry < 0.99, (
+    # At omega = 0 the beam runs along +x (columns), the direction the
+    # projector integrates, so column 8 is the entry face: half its own voxel
+    # upstream, half plus seven slab voxels downstream -- the 8-voxel chord.
+    entry = f[12, 8]
+    assert entry == pytest.approx(np.exp(-0.8), rel=0.02), (
         f"entry-face voxel has factor {entry:.4f}; the outgoing leg is missing")
 
 
@@ -113,9 +114,9 @@ def test_negative_mu_is_rejected():
 
 
 @pytest.mark.parametrize("two_theta,eta,expect", [
-    (2.0, 0.0, 2.0),          # equatorial: all of 2theta is in-plane
-    (2.0, 180.0, -2.0),       # opposite side
-    (2.0, 90.0, 0.0),         # out of plane: no in-plane deflection
+    (2.0, 90.0, -2.0),        # MIDAS eta +90 is horizontal, toward -y
+    (2.0, -90.0, 2.0),        # opposite side
+    (2.0, 0.0, 0.0),          # along the rotation axis: out of the slice
 ])
 def test_in_plane_deflection(two_theta, eta, expect):
     assert in_plane_deflection_deg(two_theta, eta) == pytest.approx(expect, abs=1e-6)

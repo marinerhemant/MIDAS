@@ -51,7 +51,7 @@ def main() -> int:
         acc = r.lineout if acc is None else acc + r.lineout
     prof = acc / len(frames)
 
-    radii = np.linspace(wide.r_min, wide.r_max, wide.n_r)
+    radii = wide.radii()
     d = radius_to_d_spacing(radii, geo)
 
     print(f"translation {mid}, {len(frames)} frames averaged")

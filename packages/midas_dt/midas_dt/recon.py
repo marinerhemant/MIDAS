@@ -35,8 +35,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .conventions import RECON_SIGN, ScanKnownLimits, recon_size
-from .sinogram import SinogramStack
+from .conventions import RECON_SIGN, ScanKnownLimits, centred_shift, recon_size
+from .sinogram import SinogramStack, empty_bins
 
 __all__ = ["Reconstruction", "reconstruct"]
 
@@ -90,7 +90,7 @@ class Reconstruction:
 def reconstruct(
     stack: SinogramStack,
     *,
-    shift: float = 0.0,
+    shift: float | None = None,
     filter_nr: int = 2,
     extra_pad: bool = True,
     variance_samples: int = 0,
@@ -104,8 +104,12 @@ def reconstruct(
 
     Parameters
     ----------
-    shift : float
-        Rotation-axis offset in pixels.
+    shift : float, optional
+        The reconstruction engine's axis shift,
+        ``ceil(n_translations / 2) - axis_column``
+        (:func:`~midas_dt.conventions.axis_to_shift`), as returned by
+        :func:`~midas_dt.center.find_centre`.  ``None`` (default) places the
+        axis midway through the translations.
     filter_nr : int
         0 none, 1 Shepp-Logan, 2 Hann (the 2023 runs' choice), 3 Hamming,
         4 ramp.
@@ -143,6 +147,18 @@ def reconstruct(
     from pathlib import Path
 
     n_bins = stack.n_bins
+    if shift is None:
+        shift = centred_shift(stack.n_translations)
+
+    # The engine transforms slices in PAIRS, so one non-finite value destroys
+    # its own slice and its partner: see sinogram.empty_bins.
+    empty = empty_bins(stack.intensity)
+    sino_in = stack.intensity
+    if empty.any():
+        log.warning("%d of %d bins have no detector coverage; their images are NaN",
+                    int(empty.sum()), n_bins)
+        sino_in = np.where(empty[:, None, None], 0.0, stack.intensity)
+
     expected = recon_size(stack.n_translations, extra_pad=extra_pad)
     log.info(
         "reconstructing %d bins of %s -> %dx%d",
@@ -152,7 +168,7 @@ def reconstruct(
     with tempfile.TemporaryDirectory(prefix="midas_dt_recon_") as tmp:
         wd = Path(tmp)
         cube = run_tomo_from_sinos(
-            stack.intensity, wd / "int", stack.omega_deg,
+            sino_in, wd / "int", stack.omega_deg,
             shifts=float(shift), filter_nr=filter_nr, do_log=False,
             extra_pad=extra_pad, n_cpus=n_cpus, backend=backend,
             deterministic=deterministic, do_cleanup=True,
@@ -166,13 +182,13 @@ def reconstruct(
                     f"variance_samples must be 0 or >= 2, got {variance_samples}"
                 )
             gen = rng if rng is not None else np.random.default_rng(0)
-            sigma = np.sqrt(np.clip(stack.variance, 0.0, None))
+            sigma = np.sqrt(np.clip(np.nan_to_num(stack.variance), 0.0, None))
             # Welford, so K samples cost K reconstructions and O(1) memory
             # rather than holding the whole stack of them.
             mean = np.zeros_like(inten, dtype=np.float64)
             m2 = np.zeros_like(inten, dtype=np.float64)
             for k in range(variance_samples):
-                noisy = stack.intensity + sigma * gen.standard_normal(sigma.shape)
+                noisy = sino_in + sigma * gen.standard_normal(sigma.shape)
                 sample = np.asarray(run_tomo_from_sinos(
                     noisy.astype(np.float32), wd / f"mc{k}", stack.omega_deg,
                     shifts=float(shift), filter_nr=filter_nr, do_log=False,
@@ -184,6 +200,12 @@ def reconstruct(
                 m2 += delta * (sample - mean)
             var = m2 / (variance_samples - 1)
             log.info("variance from %d Monte-Carlo samples", variance_samples)
+
+    if empty.any():
+        inten = np.array(inten, copy=True)
+        inten[: n_bins][empty] = np.nan
+        if var is not None:
+            var[: n_bins][empty] = np.nan
 
     if apply_sign:
         inten = inten * RECON_SIGN

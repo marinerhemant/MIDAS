@@ -71,9 +71,9 @@ import logging
 
 import numpy as np
 
-from .conventions import RECON_SIGN
+from .conventions import RECON_SIGN, shift_to_axis
 from .recon import Reconstruction
-from .sinogram import SinogramStack
+from .sinogram import SinogramStack, empty_bins
 
 __all__ = ["backproject", "sirt", "tv_reconstruct"]
 
@@ -109,7 +109,7 @@ def backproject(A, y):
     return torch.sparse.mm(A.t(), y.T).T
 
 
-def _prepare(stack: SinogramStack, size, dtype, device):
+def _prepare(stack: SinogramStack, size, dtype, device, shift=None):
     """Common setup: the operator, the data, and the geometry it implies."""
     from .direct import projection_matrix
 
@@ -118,10 +118,15 @@ def _prepare(stack: SinogramStack, size, dtype, device):
     n_bins, n_omega, n_trans = stack.intensity.shape
     size = int(size or n_trans)
     A = projection_matrix(size, stack.omega_deg, n_trans,
+                          axis_column=(None if shift is None
+                                       else shift_to_axis(shift, n_trans)),
                           dtype=dtype, device=device)
-    b = torch.as_tensor(np.asarray(stack.intensity, dtype=np.float64),
-                        dtype=dtype, device=device).reshape(n_bins, -1)
-    return A, b, size, n_bins, dtype
+    empty = empty_bins(stack.intensity)
+    values = np.asarray(stack.intensity, dtype=np.float64)
+    if empty.any():
+        values = np.where(empty[:, None, None], 0.0, values)
+    b = torch.as_tensor(values, dtype=dtype, device=device).reshape(n_bins, -1)
+    return A, b, size, n_bins, dtype, empty
 
 
 def sirt(
@@ -135,6 +140,7 @@ def sirt(
     device=None,
     dtype=None,
     callback=None,
+    shift: float | None = None,
 ) -> Reconstruction:
     """SIRT over every bin of *stack* simultaneously.
 
@@ -165,7 +171,7 @@ def sirt(
         want to compare raw iterates.
     """
     torch = _torch()
-    A, b, size, n_bins, dtype = _prepare(stack, size, dtype, device)
+    A, b, size, n_bins, dtype, empty = _prepare(stack, size, dtype, device, shift)
     n_vox = size * size
 
     ones_vox = torch.ones((1, n_vox), dtype=dtype, device=device)
@@ -187,7 +193,8 @@ def sirt(
                   / torch.clamp(torch.linalg.matrix_norm(b), min=1e-30))
     log.info("SIRT: %d iterations, relative residual %.4g", n_iter, resid)
 
-    img = x.detach().cpu().numpy().reshape(n_bins, size, size)
+    img = x.detach().cpu().numpy().reshape(n_bins, size, size).copy()
+    img[empty] = np.nan
     if apply_sign:
         img = img * RECON_SIGN
     return Reconstruction(
@@ -210,6 +217,7 @@ def tv_reconstruct(
     weighted: bool = True,
     device=None,
     dtype=None,
+    shift: float | None = None,
 ) -> Reconstruction:
     """Least squares plus an anisotropic total-variation penalty.
 
@@ -235,11 +243,11 @@ def tv_reconstruct(
     torch = _torch()
     from midas_invert import fit
 
-    A, b, size, n_bins, dtype = _prepare(stack, size, dtype, device)
+    A, b, size, n_bins, dtype, empty = _prepare(stack, size, dtype, device, shift)
     n_vox = size * size
 
     if weighted:
-        var = torch.as_tensor(np.asarray(stack.variance, dtype=np.float64),
+        var = torch.as_tensor(np.nan_to_num(np.asarray(stack.variance, dtype=np.float64)),
                               dtype=dtype, device=device).reshape(n_bins, -1)
         # Floor at a fraction of the median rather than at ~0: an unfloored
         # 1/variance gives near-empty bins astronomically large weights and the
@@ -284,7 +292,8 @@ def tv_reconstruct(
     log.info("TV: %d steps, weight %.3g, loss %.4g, relative residual %.4g",
              steps, tv_weight, float(info["loss"]), resid)
 
-    img = x.detach().cpu().numpy().reshape(n_bins, size, size)
+    img = x.detach().cpu().numpy().reshape(n_bins, size, size).copy()
+    img[empty] = np.nan
     if apply_sign:
         img = img * RECON_SIGN
     return Reconstruction(

@@ -30,6 +30,13 @@ midas-dt --params ps_dt.txt --raw-dir /data --stem sample \
          --r-min 105 --r-max 125 --out ./maps
 ```
 
+## PDF computed tomography
+
+`midas_dt.pdfct` (extra `[pdf]`, command `midas-dt-pdf`) gives a pair distribution function per voxel from
+total-scattering tomography: see [PDFCT.md](PDFCT.md). Checked on synthetic data; not validated on a measured scan.
+
+For area-detector HDF5 scans (including XRD-CT), use `midas_dt.h5scan.H5Scan`.
+
 ## Scope
 
 **In:** powder-like XRD-CT. A pencil or line beam, the sample translated
@@ -113,7 +120,21 @@ produce wrong answers. All are tested.
 | `RECON_SIGN` | **+1** — measured against a planted object. It was −1, copied from the 2023 script, and that inverted every map |
 | omega | negated once (1-ID aerotech), in `DTScan.from_stem` |
 | first frame | dropped (1-ID writes a throwaway) |
+| radius axis | `Channel.radii()`: integrator bin centres |
+| rotation axis `shift` | the engine's: `ceil(n_translations/2) - axis_column`; default = axis midway |
+| azimuth | integrator (MIDAS): 0 along +z. `odf_uniaxial` / `tensor_strain` use 0 along +y: pass `eta_convention` |
+| intensity corrections | polarisation and solid angle **off** unless set on `DTGeometry` |
 | snake | **detected** from the data, not read from a flag |
+
+**Fixed after 0.9.0 — check earlier results against these:**
+
+- `Channel.radii()` stretched the radius axis: a peak's offset from the window centre was overstated by 1/(n_r−1).
+- `find_centre(method="com")` returned the axis offset with the opposite sign to what the reconstruction uses, so an
+  off-centre axis was reconstructed about twice as far off. (The default cross-check usually flagged it.)
+- `attenuation_factors` integrated along a direction inconsistent with the projector, treated `eta = 0` as in-plane, and
+  left one voxel of path out.
+- Partial detector coverage lowered intensities or produced NaN, and one NaN bin destroyed its neighbour.
+- `fit_tensor_strain` ignored its `shift` argument.
 
 **Reading pre-2026 MIDAS DT output:** every legacy Python driver omits
 `MaxIntensityObs` from slot 5, shifting each label from index 5 on — a file
@@ -202,10 +223,11 @@ position-dependent weighting inside the sum.
 
 μ comes from the transmission channel (`mu_from_transmission`, an absorption-CT
 reconstruction through `midas-tomo`) or a uniform value over a sample mask.
-The outgoing ray is treated as parallel to the incoming one when the in-plane
-deflection is under 5° — decided from the geometry, not assumed. At 90 keV with
-rings at 100–500 px that deflection is ~0.5–2.7°, so it costs almost nothing;
-at low energy or high angle the exact path is used instead.
+The outgoing ray is treated as parallel to the incoming one when 2θ is under
+5° — decided from the geometry, not assumed. At 90 keV with rings at 100–500 px
+2θ is ~0.5–2.7°, so it costs almost nothing; at larger angles the scattered ray
+is followed, including its climb out of the slice for a sample that is uniform
+along the rotation axis.
 
 ## What it does not correct
 

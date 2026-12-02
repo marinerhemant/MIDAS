@@ -401,11 +401,33 @@ def test_exact_multiples_are_unaffected(lo, hi, rb, expect):
     assert Channel(lo, hi, r_bin=rb, eta_bin=360.0).n_r == expect
 
 
-def test_radii_helper_length_matches_n_r():
+def test_radii_helper_returns_the_integrator_bin_centres():
+    """Bin i covers [r_min + i*r_bin, r_min + (i+1)*r_bin): its centre is at
+    r_min + (i + 0.5)*r_bin.  ``linspace(r_min, r_max, n_r)`` stretched the axis
+    and overstated every peak offset from the window centre by 1/(n_r - 1)."""
     from midas_dt.channels import Channel
     for ch in (Channel(15.0, 124.26, r_bin=1.0, eta_bin=360.0),
                Channel(105.0, 125.0, r_bin=0.5, eta_bin=360.0)):
         r = ch.radii()
         assert r.shape == (ch.n_r,)
-        assert r[0] == pytest.approx(ch.r_min)
-        assert r[-1] == pytest.approx(ch.r_max)
+        np.testing.assert_allclose(r, ch.r_min + (np.arange(ch.n_r) + 0.5) * ch.r_bin)
+
+
+@pytest.mark.parametrize("r_bin", [1.0, 0.25])
+@pytest.mark.parametrize("peak", [294.0, 300.0, 306.0])
+def test_a_ring_is_fitted_at_its_true_radius(peak, r_bin):
+    """End to end through the integrator, away from the window centre too."""
+    from midas_dt import fit_lineout
+    from midas_dt.channels import Channel
+    from midas_dt.geometry import DTGeometry
+    from midas_dt.reduce import FrameReducer
+    n = 640
+    geo = DTGeometry(lsd_um=2.0e5, bc_y_px=319.5, bc_z_px=319.5, px_um=200.0,
+                     n_pixels_y=n, n_pixels_z=n, wavelength_a=0.18)
+    yy, zz = np.meshgrid(np.arange(n), np.arange(n), indexing="xy")
+    R = np.hypot(yy - 319.5, zz - 319.5)
+    img = 1000.0 * np.exp(-0.5 * ((R - peak) / 2.0) ** 2) + 10.0
+    ch = Channel(290, 310, r_bin=r_bin, eta_bin=360.0)
+    line = FrameReducer(geo, ch).reduce_frame(img).lineout
+    fitted = fit_lineout(ch.radii(), line).values[0, 0]
+    assert fitted == pytest.approx(peak, abs=0.04)

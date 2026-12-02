@@ -36,6 +36,7 @@ from typing import Sequence
 
 import numpy as np
 
+from .conventions import eta_to_horizontal, shift_to_axis
 from .direct import _profile, _torch, projection_matrix
 
 __all__ = [
@@ -82,6 +83,10 @@ def q_hat_sample_frame(two_theta_deg, eta_deg, omega_deg):
     rotation about the vertical z. In the lab
 
         q_lab = (-sin(th), cos(th) cos(eta), cos(th) sin(eta))
+
+    Here ``eta = 0`` is along +y (horizontal).  midas_integrate_v2 measures
+    azimuth from +z instead; convert with
+    :func:`midas_dt.conventions.eta_to_horizontal` (``eta + 90``).
 
     and a vector fixed in the sample appears in the lab as ``v_lab = R v_s``,
     so ``q_s = R_z(omega)^T q_lab``. Getting that transpose backwards rotates
@@ -214,7 +219,8 @@ def fit_tensor_strain(
     eta_deg,
     intensity_map=None,
     size: int | None = None,
-    shift: float = 0.0,
+    shift: float | None = None,
+    eta_convention: str | None = None,
     sigma_px: float | str = "fit",
     steps: int = 400,
     lr: float = 0.02,
@@ -239,6 +245,15 @@ def fit_tensor_strain(
         the null test wants: an intensity that is already known should not be
         re-fitted, and letting it float lets the optimiser trade intensity
         against strain.
+    shift : float, optional
+        Rotation axis, in the convention of :func:`midas_dt.recon.reconstruct`
+        (what ``find_centre`` returns).  ``None``: midway through the
+        translations.  Releases up to 0.9.0 accepted this and ignored it.
+    eta_convention : {"horizontal", "midas"}, optional
+        Where ``eta_deg`` is measured from.  ``"midas"`` is what the integrator
+        reports (0 along +z); ``"horizontal"`` is the frame of
+        :func:`q_hat_sample_frame` (0 along +y).  ``None`` assumes
+        ``"horizontal"`` and warns.
     mask_threshold : float, optional
         Fraction of the peak intensity below which a voxel is not fitted.
         Voxels with no sample in them have no spacing to measure, and fitting
@@ -248,6 +263,12 @@ def fit_tensor_strain(
     from midas_invert import fit
 
     li = np.asarray(lineouts, dtype=np.float64)
+    if not np.isfinite(li).all():
+        raise ValueError(
+            f"lineouts contain {int((~np.isfinite(li)).sum())} non-finite values. "
+            "Drop the azimuths or radii the detector does not cover; one NaN "
+            "makes the whole fit NaN.")
+    eta_deg = eta_to_horizontal(eta_deg, eta_convention, caller="fit_tensor_strain")
     n_rings, n_w, n_eta, n_t, n_r = li.shape
     size = int(size or n_t)
     dev = device or "cpu"
@@ -257,6 +278,8 @@ def fit_tensor_strain(
     # Sparse would save nothing at this size (14 x 256 per omega) and the dense
     # form lets the whole rotation axis go through one batched mat-mul.
     A_sp = projection_matrix(size, np.asarray(omega_deg, dtype=np.float64), n_t,
+                             axis_column=(None if shift is None
+                                          else shift_to_axis(shift, n_t)),
                              dtype=dt, device=dev)
     A = A_sp.to_dense().reshape(n_w, n_t, size * size)
 

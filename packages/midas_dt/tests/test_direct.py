@@ -349,11 +349,12 @@ def test_moment_seed_is_on_the_right_order_of_magnitude():
     A ray crossing the sample integrates ~size voxels, so the right seed is a
     per-ray peak divided by the path length, not a sum over rays.
     """
-    from midas_dt.direct import _seed
+    from midas_dt.direct import _covered_lineouts, _seed
     sino, omega, r, truth, _ = _planted()
     stack = _stack_from(sino, omega, len(r))
 
-    *_, amp_scale = _seed(stack, 16, len(r), None, None, torch.float64, None)
+    cube, _, radii = _covered_lineouts(stack)
+    *_, amp_scale = _seed(stack, cube, radii, 16, None, None, torch.float64, None)
     true_amp = truth["amp"][truth["mask"]].mean()      # 100 and 60 -> ~85
     ratio = amp_scale / true_amp
     assert 0.05 < ratio < 20.0, (

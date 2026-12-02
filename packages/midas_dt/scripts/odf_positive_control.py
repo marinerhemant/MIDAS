@@ -242,7 +242,7 @@ def plant(geometry: str, rng, n_cryst: int = N_CRYST):
     # planted POLE-FIGURE S, from the same binned normals the fit will see. This
     # is the quantity the fit estimates, and it can differ in SIGN from S_axis.
     eta_c = 0.5 * (eta_edges[:-1] + eta_edges[1:])
-    cosT = fibre_cos_theta(RING_2TH, eta_c)        # (n_eta, n_ring)
+    cosT = fibre_cos_theta(RING_2TH, eta_c, eta_convention="horizontal")  # (n_eta, n_ring)
     w = PF / np.maximum(PF.sum(axis=1, keepdims=True), 1e-9)
     S_pole = 0.5 * (3 * np.einsum("ver,er->v", w, cosT ** 2) / len(RING_2TH) - 1)
 
@@ -347,7 +347,8 @@ def run_contrast(projected, S_pole, xy, contrast, rng, background="estimated"):
 
     eta_c = np.linspace(-np.pi, np.pi, n_eta, endpoint=False) + np.pi / n_eta
     from midas_dt.odf_uniaxial import uniaxial_design
-    design = uniaxial_design(fibre_cos_theta(RING_2TH, eta_c), N_L).reshape(-1, N_L)
+    design = uniaxial_design(fibre_cos_theta(RING_2TH, eta_c, eta_convention="horizontal"),
+                             N_L).reshape(-1, N_L)
 
     rays = build_rays(len(xy), xy)
     model = UniaxialODFModel(design, rays, good.reshape(n_ray, -1)[:len(rays)],

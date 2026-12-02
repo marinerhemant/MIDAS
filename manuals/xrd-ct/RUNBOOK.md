@@ -109,7 +109,11 @@ centre of mass:           column 7.132 of 0..13   ->   0.7132 mm
 
 Consistent with the independently recorded column centre of 0.718 mm.
 
-Then `find_centre(stack, method="com+sweep")` — **two estimators, and it flags disagreement**
+> **2026-12-01.** The axis shift used on this scan was `axis_column - (n-1)/2` (+0.687 px), which has the opposite
+> sign to the engine's `ceil(n/2) - axis_column` (−0.19 px): the reconstructions below were about 0.87 translations
+> off centre. Re-measure the diameter, CV and branch comparison before quoting them. See phase 1b §1b.2.
+
+Then `find_centre(stack, method="com")` — **two estimators, and it flags disagreement**
 rather than preferring one. On a near-symmetric object expect them to disagree, and read that as
 the centre genuinely not being well determined.
 

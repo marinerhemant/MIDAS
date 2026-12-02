@@ -35,6 +35,16 @@ keeps saying so.
 correction and cannot be one: a single number per ray cannot invert a
 position-dependent weighting inside the sum. Not provided.
 
+Geometry
+--------
+The same one :func:`~midas_dt.direct.projection_matrix` and the gridrec images
+use: image columns are ``x``, rows are ``y``, and detector (translation)
+coordinate ``t = x sin(omega) + y cos(omega)``.  So in the image the incident
+beam travels along ``(cos omega, -sin omega)``, i.e. at ``-omega`` from ``+x``.
+Azimuth is the integrator's (MIDAS) ``eta``: 0 along +z (the rotation axis),
++90 deg along -y.  Releases up to 0.9.0 integrated along a different direction
+and treated ``eta = 0`` as in-plane.
+
 Everything here needs ``mu`` at the beam energy. The usual source is the
 transmission channel recorded alongside the diffraction -- an absorption CT
 reconstruction, in units of inverse pixels. :func:`mu_from_transmission` does
@@ -49,11 +59,15 @@ import logging
 
 import numpy as np
 
-from .recon import Reconstruction
+from .conventions import ScanKnownLimits
+from .recon import Reconstruction, reconstruct
+from .sinogram import SinogramStack
 
 __all__ = [
     "attenuation_factors",
     "attenuated_projection_matrix",
+    "mean_attenuation",
+    "rotation_attenuation",
     "correct_reconstruction",
     "mu_from_transmission",
     "uniform_mu",
@@ -83,6 +97,7 @@ def mu_from_transmission(
     omega_deg,
     *,
     pixel_size: float = 1.0,
+    shift: float | None = None,
     **recon_kw,
 ) -> np.ndarray:
     """Reconstruct ``mu`` from a transmission sinogram, via ``midas-tomo``.
@@ -91,13 +106,15 @@ def mu_from_transmission(
     ``I / I_0`` -- already normalised by the incident flux. The log is taken
     here, so pass transmittance and not its logarithm.
 
+    ``shift`` and ``recon_kw`` are those of :func:`~midas_dt.recon.reconstruct`;
+    use the same ones as for the diffraction data, so the two images share a
+    grid.
+
     Returns ``mu`` in inverse pixels on the reconstruction grid, ready for
     :func:`attenuation_factors`. Negative values (noise around zero
     attenuation in air) are clipped to zero: a negative mu is unphysical and
     would *amplify* rather than attenuate downstream.
     """
-    from midas_tomo import run_tomo_from_sinos
-
     t = np.asarray(transmission_sinogram, dtype=np.float64)
     if t.ndim != 2:
         raise ValueError(f"transmission must be (n_omega, n_trans), got {t.shape}")
@@ -111,12 +128,13 @@ def mu_from_transmission(
     # path integral and poison the whole reconstruction.
     proj = -np.log(np.clip(t, 1e-6, None))
 
-    import tempfile
-    with tempfile.TemporaryDirectory() as td:
-        cube = run_tomo_from_sinos(
-            proj[None, :, :].astype(np.float32), td, np.asarray(omega_deg),
-            do_log=False, **recon_kw)
-    mu = np.asarray(cube[0, 0], dtype=np.float64) / max(float(pixel_size), 1e-12)
+    stack = SinogramStack(
+        intensity=proj[None, :, :], variance=np.zeros((1, *proj.shape)),
+        omega_deg=np.asarray(omega_deg, dtype=np.float64),
+        channel=None, bin_shape=(1, 1),
+        limits=ScanKnownLimits(snake_corrected=False, omega_negated=False))
+    rec = reconstruct(stack, shift=shift, **recon_kw)
+    mu = np.asarray(rec.intensity[0], dtype=np.float64) / max(float(pixel_size), 1e-12)
     n_neg = int((mu < 0).sum())
     if n_neg:
         log.info("clipped %d negative mu voxels (%.1f%%) to zero",
@@ -125,34 +143,49 @@ def mu_from_transmission(
 
 
 def in_plane_deflection_deg(two_theta_deg: float, eta_deg: float) -> float:
-    """In-plane component of the scattering direction, in degrees.
+    """Angle of the scattered ray's in-slice projection from the incident beam.
 
-    A slice reconstruction is 2-D, so only the in-plane part of the diffracted
-    ray can be modelled. ``eta = 0`` or ``180`` puts the whole of ``2theta`` in
-    the plane; ``eta = +-90`` sends the ray out of the slice entirely, where a
-    2-D attenuation model has nothing to say.
+    Degrees, signed, positive toward +y.  ``eta`` is the MIDAS azimuth: at
+    ``eta = +-90`` the ray lies in the slice and the deflection is the whole
+    ``-+2theta``; at ``eta = 0`` or ``180`` it leaves the slice (along the
+    rotation axis) and its in-plane projection is undeflected.
     """
+    tt = np.deg2rad(two_theta_deg)
     return float(np.degrees(np.arctan2(
-        np.sin(np.deg2rad(two_theta_deg)) * np.cos(np.deg2rad(eta_deg)),
-        np.cos(np.deg2rad(two_theta_deg)),
-    )))
+        -np.sin(tt) * np.sin(np.deg2rad(eta_deg)), np.cos(tt))))
 
 
-def _path_integral(mu: np.ndarray, angle_deg: float) -> np.ndarray:
-    """Cumulative ``mu`` upstream of every voxel for a beam at *angle_deg*.
+def _exit_path_stretch(two_theta_deg: float, eta_deg: float) -> float:
+    """Path length per unit in-slice length for the scattered ray.
 
-    Rotate so the beam runs along +row, cumulative-sum, rotate back. The
-    cumulative sum is exclusive -- a voxel is not attenuated by itself -- and
-    the half-voxel of self-attenuation that a rigorous treatment would include
-    is below the accuracy of everything else here.
+    For a sample that does not change along the rotation axis over the height
+    the ray climbs before leaving it, the 3-D exit path is the in-slice path
+    divided by the cosine of the ray's elevation.
     """
+    tt = np.deg2rad(two_theta_deg)
+    cos_el = np.hypot(np.cos(tt), np.sin(tt) * np.sin(np.deg2rad(eta_deg)))
+    return float(1.0 / max(cos_el, 1e-6))
+
+
+def _upstream(mu: np.ndarray, direction_deg: float) -> np.ndarray:
+    """``mu`` integrated from outside up to each voxel's CENTRE, for a ray
+    travelling at *direction_deg* from +x (columns) toward +y (rows): the
+    voxels before it plus half of its own.  (Leaving the voxel itself out, as
+    releases up to 0.9.0 did, drops one voxel of path over the two legs.)"""
     from scipy.ndimage import rotate
 
-    rot = rotate(mu, angle_deg, reshape=False, order=1, mode="constant", cval=0.0)
-    acc = np.cumsum(rot, axis=0) - rot                       # exclusive
-    back = rotate(acc, -angle_deg, reshape=False, order=1, mode="constant",
-                  cval=0.0)
+    rot = rotate(mu, direction_deg - 90.0, reshape=False, order=1,
+                 mode="constant", cval=0.0)
+    acc = np.cumsum(rot, axis=0) - 0.5 * rot
+    back = rotate(acc, 90.0 - direction_deg, reshape=False, order=1,
+                  mode="constant", cval=0.0)
     return np.clip(back, 0.0, None)
+
+
+def _downstream(mu: np.ndarray, direction_deg: float) -> np.ndarray:
+    """``mu`` integrated from each voxel out of the sample along
+    *direction_deg*: the upstream integral for the opposite direction."""
+    return _upstream(mu, direction_deg + 180.0)
 
 
 def attenuation_factors(
@@ -173,18 +206,16 @@ def attenuation_factors(
     mu : (size, size) array
         Linear attenuation coefficient in inverse pixels.
     two_theta_deg, eta_deg : float
-        Scattering geometry of the channel being corrected. The outgoing ray
-        leaves the voxel deflected by the in-plane part of ``2theta`` (see
-        :func:`in_plane_deflection_deg`).
+        Scattering geometry of the channel being corrected (MIDAS ``eta``).
+        The outgoing ray leaves the voxel at
+        :func:`in_plane_deflection_deg` from the beam, and its path is
+        lengthened by its elevation out of the slice, assuming the sample is
+        uniform along the rotation axis over that height.
     small_angle : bool, optional
         Treat the outgoing ray as parallel to the incoming one. Defaults to
-        True when the in-plane deflection is under 5 degrees, which is the
-        normal case at synchrotron energies -- at 90 keV with rings at
-        100-500 px and a metre of sample-detector distance, ``2theta`` is
-        roughly 0.5-2.7 degrees and the approximation costs almost nothing.
-        It is NOT safe at low energy or for high-angle rings, so it is
-        computed rather than assumed, and the exact path is used when the
-        deflection is large.
+        True when ``2theta`` is under 5 degrees, the normal case for XRD-CT at
+        synchrotron energies. It is NOT safe for high-angle rings, so it is
+        computed rather than assumed.
 
     Notes
     -----
@@ -201,14 +232,10 @@ def attenuation_factors(
     if not mu.any():
         return np.ones((omega.size, *mu.shape))
 
-    defl = in_plane_deflection_deg(two_theta_deg, eta_deg)
     if small_angle is None:
-        small_angle = abs(defl) < 5.0
-    if abs(np.cos(np.deg2rad(eta_deg))) < 0.2 and abs(two_theta_deg) > 1e-9:
-        log.warning(
-            "eta=%.1f deg puts the diffracted ray nearly out of the slice; a "
-            "2-D attenuation model cannot represent its exit path and the "
-            "outgoing term will be underestimated", eta_deg)
+        small_angle = abs(two_theta_deg) < 5.0
+    defl = 0.0 if small_angle else in_plane_deflection_deg(two_theta_deg, eta_deg)
+    stretch = 1.0 if small_angle else _exit_path_stretch(two_theta_deg, eta_deg)
 
     out = np.empty((omega.size, *mu.shape))
     for i, om in enumerate(omega):
@@ -217,27 +244,92 @@ def attenuation_factors(
         # DOWNSTREAM integral, not the upstream one. Using upstream for both
         # would say a voxel at the entry face escapes for free, which is
         # backwards and would bias the correction the wrong way.
-        l_in = _path_integral(mu, om)
-        l_out = _downstream(mu, om if small_angle else om + defl)
+        l_in = _upstream(mu, -om)
+        l_out = _downstream(mu, -om + defl) * stretch
         out[i] = np.exp(-(l_in + l_out))
     np.clip(out, 1e-12, 1.0, out=out)
     return out
 
 
-def _downstream(mu: np.ndarray, angle_deg: float) -> np.ndarray:
-    """Cumulative ``mu`` DOWNSTREAM of every voxel along *angle_deg*.
+def _check_mean_inputs(mu, two_theta_deg, eta_deg):
+    mu = np.asarray(mu, dtype=np.float64)
+    if mu.ndim != 2 or mu.shape[0] != mu.shape[1]:
+        raise ValueError(f"mu must be a square 2-D grid, got {mu.shape}")
+    if np.any(mu < 0):
+        raise ValueError("mu has negative entries; attenuation cannot amplify")
+    tts = np.atleast_1d(np.asarray(two_theta_deg, dtype=np.float64))
+    etas = (np.arange(8) * 45.0 - 180.0 + 22.5 if eta_deg is None
+            else np.atleast_1d(np.asarray(eta_deg, dtype=np.float64)))
+    return mu, tts, etas
 
-    The outgoing leg: what the diffracted beam still has to cross to escape.
-    Computed as the reversed exclusive cumulative sum, not as
-    ``total - upstream``, so it stays consistent with the same interpolation.
+
+def mean_attenuation(
+    mu: np.ndarray,
+    omega_deg,
+    two_theta_deg,
+    *,
+    eta_deg=None,
+) -> np.ndarray:
+    """Attenuation of every voxel, averaged over rotation and azimuth.
+
+    ``(n_two_theta, size, size)``: the factor an azimuthally integrated pattern
+    suffered at each scattering angle, for dividing a reconstructed pattern by.
+    This is what total scattering needs: ``2theta`` spans tens of degrees, so a
+    single-angle factor does not apply.
+
+    APPROXIMATE for the same reason as :func:`correct_reconstruction`: the
+    reconstruction assumed the unattenuated Radon model.  Factors vary smoothly
+    with ``2theta``, so a handful of angles interpolated onto the Q axis is
+    enough.
+
+    Parameters
+    ----------
+    two_theta_deg : sequence of float
+    eta_deg : sequence of float, optional
+        Azimuths that were integrated (MIDAS convention).  Default: eight,
+        spread over the full circle.  Pass the covered range for a detector
+        that sees only part of it.
     """
-    from scipy.ndimage import rotate
+    mu, tts, etas = _check_mean_inputs(mu, two_theta_deg, eta_deg)
+    omega = np.asarray(omega_deg, dtype=np.float64).ravel()
+    if not mu.any():
+        return np.ones((tts.size, *mu.shape))
 
-    rot = rotate(mu, angle_deg, reshape=False, order=1, mode="constant", cval=0.0)
-    acc = np.cumsum(rot[::-1], axis=0)[::-1] - rot           # exclusive
-    back = rotate(acc, -angle_deg, reshape=False, order=1, mode="constant",
-                  cval=0.0)
-    return np.clip(back, 0.0, None)
+    out = np.zeros((tts.size, *mu.shape))
+    for om in omega:
+        out += _factors_at(mu, om, tts, etas)
+    out /= omega.size
+    np.clip(out, 1e-12, 1.0, out=out)
+    return out
+
+
+def _factors_at(mu, om, tts, etas) -> np.ndarray:
+    """Azimuth-averaged attenuation at one rotation, ``(n_two_theta, X, X)``."""
+    t_in = np.exp(-_upstream(mu, -om))
+    out = np.empty((tts.size, *mu.shape))
+    for k, tt in enumerate(tts):
+        acc = np.zeros_like(mu)
+        for eta in etas:
+            defl = in_plane_deflection_deg(tt, eta)
+            acc += np.exp(-_downstream(mu, -om + defl) * _exit_path_stretch(tt, eta))
+        out[k] = t_in * acc / etas.size
+    return out
+
+
+def rotation_attenuation(mu, omega_deg, two_theta_deg, *, eta_deg=None) -> np.ndarray:
+    """Azimuth-averaged attenuation of every voxel at every rotation.
+
+    ``(n_two_theta, n_omega, size, size)``, float32: what
+    :func:`mean_attenuation` averages over rotation, for putting into a forward
+    operator instead.  Same parameters.
+    """
+    mu, tts, etas = _check_mean_inputs(mu, two_theta_deg, eta_deg)
+    omega = np.asarray(omega_deg, dtype=np.float64).ravel()
+    out = np.ones((tts.size, omega.size, *mu.shape), dtype=np.float32)
+    if mu.any():
+        for i, om in enumerate(omega):
+            out[:, i] = np.clip(_factors_at(mu, om, tts, etas), 1e-12, 1.0)
+    return out
 
 
 def attenuated_projection_matrix(
@@ -246,6 +338,7 @@ def attenuated_projection_matrix(
     n_det: int,
     factors: np.ndarray,
     *,
+    axis_column=None,
     dtype=None,
     device=None,
 ):
@@ -261,7 +354,8 @@ def attenuated_projection_matrix(
 
     from .direct import projection_matrix
 
-    A = projection_matrix(size, angles_deg, n_det, dtype=dtype, device=device)
+    A = projection_matrix(size, angles_deg, n_det, axis_column=axis_column,
+                          dtype=dtype, device=device)
     f = np.asarray(factors, dtype=np.float64)
     n_ang = len(np.asarray(angles_deg).ravel())
     if f.shape != (n_ang, size, size):

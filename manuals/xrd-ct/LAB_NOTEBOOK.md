@@ -899,3 +899,24 @@ Stated so absence is not mistaken for a negative result:
   the cause on mechanism (§5b-ter), so peak-fitting cannot fix the area structure.
 * U₃O₈ re-integration, regressed against the 2023 output.
 * A **free-axis** (non-axial) fibre fit. The forward model supports it; it has not been run.
+
+---
+
+## 9. 2026-12-01 — code defects in `midas_dt` (0.9.0 and earlier), and what they touch
+
+Found while building PDF computed tomography; each reproduced on synthetic data, fixed in the working tree with a test
+that fails on the old code. **Not yet released, and not put through `/verify`.**
+
+| defect | measured | earlier results it can touch |
+|---|---|---|
+| `Channel.radii()` not the integrator's bin centres | up to 0.34 px at 1 px bins, 0.09 px at 0.25 px, over ±10 px; offsets from the window centre × 1/(n_r−1) | any `RMEAN` from branches A, B, C |
+| `find_centre` com shift sign and half pixel | sharpest engine shift = ceil(n/2) − axis column | any off-centre-axis reconstruction; **the 11-ID-C CeO₂ run (about 0.87 translations off)** |
+| `attenuation_factors` direction, `eta` origin, missing voxel of path | direction 90° off at ω = 0 and rotating the wrong way | any absorption correction |
+| partial detector coverage | flat frame fell to 0.11 of its level; plain sum NaN | multi-η channels reaching past the detector |
+| one NaN sinogram bin | destroyed its gridrec partner too | the same |
+| no polarisation / solid-angle switch on `DTGeometry` | — | azimuth-resolved intensities (texture) carried the polarisation pattern |
+| `fit_tensor_strain(shift=)` ignored | — | tensor fits of off-centre scans |
+| `tensor_strain` / `odf_uniaxial` `eta` origin differs from the integrator's by 90° | convention, not a code change in behaviour | **check which `η` earlier texture and tensor results were given** |
+
+Probes and their output: `$ANALYSIS/dt_pdf_ct_investigation_2026-12-01/probes/`.
+

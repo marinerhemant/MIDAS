@@ -75,6 +75,21 @@ class DTGeometry:
     #: sub-pixel radial shift; it is peak position, and therefore strain, that
     #: cares.
     residual_corr_path: str | None = None
+    #: Pixel-intensity corrections applied by the integrator (each pixel divided
+    #: by solid-angle x polarisation factor).  OFF by default, as in
+    #: ``midas_integrate_v2`` and in releases up to 0.9.0; total-scattering work
+    #: needs both ON.
+    solid_angle_correction: bool = False
+    polarization_correction: bool = False
+    polarization_fraction: float = 0.99
+    #: Azimuth of the polarisation plane, MIDAS convention (90 = horizontal).
+    polarization_plane_eta_deg: float = 90.0
+    #: MIDAS image transform the geometry was calibrated in (1 = flip Y,
+    #: 2 = flip Z, 3 = transpose), applied by the integrator to each frame.
+    #: Leave empty when the frame reader has already transformed the frames
+    #: (:class:`~midas_dt.scan.DTScan` with ``flip_vertical``).
+    #: ``n_pixels_y`` / ``n_pixels_z`` are the counts AFTER the transform.
+    im_trans: tuple = ()
 
     @property
     def energy_kev(self) -> float:
@@ -127,6 +142,15 @@ class DTGeometry:
             tx=t(self.tx_deg), ty=t(self.ty_deg), tz=t(self.tz_deg),
         )
         kw.update({k: t(v) for k, v in self.v2_distortion().items()})
+        if self.solid_angle_correction:
+            kw["SolidAngleCorrection"] = 1
+        if self.polarization_correction:
+            kw["PolarizationCorrection"] = 1
+        kw["PolarizationFraction"] = float(self.polarization_fraction)
+        kw["PolarizationPlaneEtaDeg"] = float(self.polarization_plane_eta_deg)
+        if self.im_trans:
+            kw["NrTransOpt"] = len(self.im_trans)
+            kw["TransOpt"] = [int(v) for v in self.im_trans]
         if self.residual_corr_path:
             # The spec takes a path, not an array: the map is one float64 per
             # detector pixel (66 MB at 2880 x 2880), so the integrator memory-maps
@@ -247,13 +271,21 @@ def from_calibration(result: Any) -> DTGeometry:
     # RhoD is the scale the distortion polynomial is defined against, so the
     # class default (150 mm) applied to a detector it does not describe rescales
     # every distortion term. Resolve it from the geometry that just arrived.
-    rho_d = 150000.0
-    try:
-        from midas_distortion import resolve_rho_d_um
-        rho_d = float(resolve_rho_d_um(None, NrPixelsY=ny, NrPixelsZ=nz,
-                                       BC_y=bcy, BC_z=bcz, pxY=px, pxZ=px)[0])
-    except Exception:                                    # pragma: no cover
-        log.warning("could not resolve RhoD; falling back to %.0f um", rho_d)
+    rho_d = float(getattr(result, "rho_d_um", 0.0) or 0.0)
+    if rho_d <= 0.0:
+        # A result from a calibrate-v2 that did not record the radius it used.
+        # It was the corner distance from the SEED beam centre; the refined one
+        # is the fallback.
+        seeded = float(getattr(result, "seed_Lsd", 0.0) or 0.0) > 0.0
+        cy = float(result.seed_BC_y) if seeded else bcy
+        cz = float(result.seed_BC_z) if seeded else bcz
+        try:
+            from midas_distortion import resolve_rho_d_um
+            rho_d = float(resolve_rho_d_um(None, NrPixelsY=ny, NrPixelsZ=nz,
+                                           BC_y=cy, BC_z=cz, pxY=px, pxZ=px)[0])
+        except Exception:                                # pragma: no cover
+            rho_d = 150000.0
+            log.warning("could not resolve RhoD; falling back to %.0f um", rho_d)
 
     return DTGeometry(
         lsd_um=float(result.Lsd),
@@ -271,6 +303,7 @@ def from_calibration(result: Any) -> DTGeometry:
         # calibration only writes this when build_residual_corr=True.
         residual_corr_path=(str(getattr(result, "residual_corr_bin_path", "") or "")
                             or None),
+        im_trans=tuple(int(v) for v in (getattr(result, "im_trans", ()) or ())),
     )
 
 
@@ -336,6 +369,10 @@ def geometry_from_legacy_params(path: str | Path) -> DTGeometry:
         wavelength_a=p["Wavelength"],
         tx_deg=p.get("tx", 0.0), ty_deg=p.get("ty", 0.0), tz_deg=p.get("tz", 0.0),
         distortion=distortion, rho_d_um=p.get("RhoD", 150000.0),
+        solid_angle_correction=bool(int(float(p.get("SolidAngleCorrection", 0) or 0))),
+        polarization_correction=bool(int(float(p.get("PolarizationCorrection", 0) or 0))),
+        polarization_fraction=float(p.get("PolarizationFraction", 0.99)),
+        polarization_plane_eta_deg=float(p.get("PolarizationPlaneEtaDeg", 90.0)),
     )
     log.info("loaded geometry from %s: %s", Path(path).name, geo.describe())
     return geo

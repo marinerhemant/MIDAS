@@ -1,6 +1,16 @@
 # Hard rules — total scattering and PDF
 
 > Part of the **pdf doc set**. Spine: [`README.md`](README.md).
+
+> **2026-12-02: several of these changed in midas-pdf 0.4.1, midas-integrate-v2 0.9.2 and midas-calibrate-v2 0.26.1 (not
+> `/verify`-d).** The rules below were written against the earlier releases (0.4.0, 0.9.1, 0.26.0). Now:
+> rule 2, the calibration hand-off now carries `RhoD`, the image transform and the residual map; rule 3,
+> `fourier_sine_transform` handles a non-uniform Q grid; rule 9, `refine_multi_phase` reports amplitude fractions with
+> uncertainties; rule 11, `strain_crlb` / `recover_strain` flag undetermined components; rule 12, RMC keeps species
+> names; rule 13, the command applies `--mask`, reads HDF5 and refuses `--compton` / `--absorption-mu-R` (S(Q) there is
+> still not physical); rule 17, degenerate uncertainties are NaN, `--pin-geometry` works and CIF `U_iso` is read; rule
+> 18, the Bayesian fits take a seed. Rules 1, 4 to 8, 10, 14 to 16 and 19 stand, as does the need to switch the
+> intensity corrections on.
 > Written 2026-09-10 from a from-scratch re-run of one real beamtime. Every rule here was
 > written after something silently produced a wrong answer, or would have; none is a style
 > preference. `$ANALYSIS/...` paths are provenance, defined at the end of the spine.

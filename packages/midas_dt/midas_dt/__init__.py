@@ -30,6 +30,11 @@ from .conventions import (
     FIT_OUTPUT_NAMES,
     RECON_SIGN,
     aps_1id_omega,
+    axis_pixel,
+    axis_to_shift,
+    centred_shift,
+    eta_to_horizontal,
+    shift_to_axis,
     fit_output_index,
     is_additive,
     recon_size,
@@ -46,6 +51,8 @@ from .branches import (
 from .absorption import (
     attenuated_projection_matrix,
     attenuation_factors,
+    mean_attenuation,
+    rotation_attenuation,
     correct_reconstruction,
     mu_from_transmission,
     uniform_mu,
@@ -96,7 +103,7 @@ from .maps import (
 from .peakfit import LineoutFit, fit_lineout
 from .center import CentreResult, centre_of_mass_shift, find_centre
 from .recon import Reconstruction, reconstruct
-from .sinogram import SinogramStack, assemble
+from .sinogram import SinogramStack, assemble, collapse_eta, empty_bins
 from .geometry import (
     DTGeometry,
     from_calibration,
@@ -195,6 +202,15 @@ __all__ = [
     "fit_lineout",
     "attenuated_projection_matrix",
     "attenuation_factors",
+    "mean_attenuation",
+    "rotation_attenuation",
+    "axis_pixel",
+    "axis_to_shift",
+    "centred_shift",
+    "shift_to_axis",
+    "eta_to_horizontal",
+    "collapse_eta",
+    "empty_bins",
     "correct_reconstruction",
     "index_rings",
     "laplace_sigma",

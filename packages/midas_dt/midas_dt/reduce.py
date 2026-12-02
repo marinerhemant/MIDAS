@@ -22,6 +22,7 @@ import numpy as np
 
 from .channels import Channel
 from .geometry import DTGeometry
+from .sinogram import collapse_eta
 
 __all__ = ["ReducedFrame", "FrameReducer", "poisson_variance"]
 
@@ -65,8 +66,13 @@ class ReducedFrame:
 
     @property
     def lineout(self) -> np.ndarray:
-        """Eta-collapsed 1-D profile: sum over azimuth at each radius."""
-        return np.nansum(self.intensity, axis=0)
+        """Eta-collapsed 1-D profile: sum over azimuth at each radius.
+
+        Coverage-aware (:func:`~midas_dt.sinogram.collapse_eta`): where only
+        part of the ring is on the detector the covered bins are scaled up to
+        the full ring, and a radius with no covered bin is NaN.
+        """
+        return collapse_eta(self.intensity, axis=0)
 
     @property
     def lineout_variance(self) -> np.ndarray:
@@ -77,7 +83,7 @@ class ReducedFrame:
         counts, and a sigma guessed from the summed intensity would be wrong
         wherever the illumination is uneven.
         """
-        return np.nansum(self.variance, axis=0)
+        return collapse_eta(self.intensity, self.variance, axis=0)[1]
 
 
 class FrameReducer:

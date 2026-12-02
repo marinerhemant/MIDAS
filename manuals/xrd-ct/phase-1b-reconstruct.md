@@ -58,6 +58,13 @@ only asserts |sweep − com| ≤ 1.0 px. Do not quote the third decimal.
 
 A wrong shift blurs or doubles every voxel. It does not error.
 
+**What `shift` means** (corrected 2026-12-01, midas-dt after 0.9.0). Every `shift` is the engine's:
+`shift = ceil(n_translations / 2) - axis_column`, so an axis midway through the translations is **0.5** (even count) or
+**1.0** (odd), not 0. Use `midas_dt.axis_to_shift(axis_column, n)`; `shift=None` now means midway.
+**In 0.9.0 and earlier `find_centre(method="com")` returned `axis_column - (n-1)/2`, with the opposite sign**: an
+off-centre axis was reconstructed roughly twice as far off. The cross-check usually reported disagreement. Re-run any
+reconstruction whose axis was not at the middle, and any that computed the shift by that formula by hand.
+
 ## 1b.3 `RECON_SIGN` is +1
 
 `midas_dt.conventions.RECON_SIGN` is **+1**, measured against a planted object.
@@ -127,7 +134,11 @@ switch, re-run `compare()` and say which one produced the numbers you report.
 ## 1b.6 Absorption — predict it before invoking it
 
 `midas_dt.absorption`: `uniform_mu`, `mu_from_transmission`, `attenuation_factors`,
-`attenuated_projection_matrix`, `correct_reconstruction`.
+`attenuated_projection_matrix`, `correct_reconstruction`, `mean_attenuation`, `rotation_attenuation`.
+
+**Fixed 2026-12-01 (midas-dt after 0.9.0).** `attenuation_factors` integrated along a direction inconsistent with the
+projector, treated `eta = 0` as in-plane (the integrator's `eta = 0` is along the rotation axis), and left one voxel of
+path out. Absorption factors computed with 0.9.0 or earlier are wrong.
 
 **Quantify the expected effect before blaming absorption for anything.** On the CeO₂ scan the
 predicted absorption effect on azimuthal intensity was **0.000 %**, which removed it from the

@@ -9,6 +9,8 @@ Samples:       <composition, density or packing, container geometry — per fram
 Energy or λ:   <keV or Å — or "find it": the tabulated K edge of the mono foil>
 ```
 
+For a PDF **per voxel** of a tomography scan, see `packages/midas_dt/PDFCT.md` (checked on synthetic data only).
+
 Everything else is worked out. **Sample facts are inputs you state, not outputs you tune**
 (hard rule 15). If they are unknown, say so in the report.
 

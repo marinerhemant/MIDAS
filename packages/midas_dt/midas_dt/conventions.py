@@ -29,7 +29,102 @@ __all__ = [
     "is_additive",
     "recon_size",
     "unsnake",
+    "axis_to_shift",
+    "shift_to_axis",
+    "centred_shift",
+    "axis_pixel",
+    "ETA_CONVENTIONS",
+    "eta_to_horizontal",
 ]
+
+
+# ---------------------------------------------------------------- rotation axis
+#
+# Every ``shift`` argument in midas_dt is the reconstruction engine's
+# (``midas_tomo``) shift, NOT the offset of the axis from the middle of the
+# scan.  Measured against analytic sinograms with the axis at known columns
+# (``tests/test_center.py``):
+#
+#     shift = ceil(n_translations / 2) - axis_column
+#
+# so an axis in the middle of the translations, column ``(n - 1) / 2``, is
+# ``shift = 0.5`` for an even number of translations and ``1.0`` for an odd one,
+# not ``0``.  In the reconstructed image the axis sits at pixel
+# ``(row, col) = (X/2 - 1, X/2 - 1 - round(shift))``.
+
+def axis_to_shift(axis_column: float, n_translations: int) -> float:
+    """Engine ``shift`` for a rotation axis at *axis_column* (0-based, translations)."""
+    return (n_translations + n_translations % 2) / 2.0 - float(axis_column)
+
+
+def shift_to_axis(shift: float, n_translations: int) -> float:
+    """Rotation-axis column (0-based, translations) that an engine ``shift`` assumes."""
+    return (n_translations + n_translations % 2) / 2.0 - float(shift)
+
+
+def centred_shift(n_translations: int) -> float:
+    """The ``shift`` that puts the axis midway through the translations."""
+    return axis_to_shift((n_translations - 1) / 2.0, n_translations)
+
+
+def axis_pixel(shift: float, size: int) -> tuple[int, int]:
+    """``(row, col)`` of the rotation axis in a gridrec image of edge *size*.
+
+    The engine translates the image by C ``round(shift)`` -- halves go AWAY FROM
+    ZERO, so -2.5 becomes -3 -- applied to the value it reads back from its
+    parameter file (six decimals, single precision).
+    """
+    import math
+
+    import numpy as np
+
+    seen = float(np.float32(float(f"{float(shift):f}")))
+    rounded = int(math.copysign(math.floor(abs(seen) + 0.5), seen))
+    half = size // 2 - 1
+    return half, half - rounded
+
+
+# ---------------------------------------------------------------- azimuth
+#
+# Two azimuth origins exist in this package.
+#
+# ``"midas"``       what midas_integrate_v2 bins (and therefore Channel and
+#                   ReducedFrame): eta = 0 along +z (vertical, up), +90 deg
+#                   along -y.  Also what texture_nodes assumes.
+# ``"horizontal"``  what odf_uniaxial and tensor_strain are written in:
+#                   q_lab = (-sin th, cos th cos eta, cos th sin eta), i.e.
+#                   eta = 0 along +y and +90 deg along +z.
+#
+# eta_horizontal = eta_midas + 90.  Feeding integrator azimuths to a
+# "horizontal" function exchanges the in-plane and rotation-axis directions and
+# raises no error.
+
+ETA_CONVENTIONS: Final[tuple[str, str]] = ("horizontal", "midas")
+
+
+def eta_to_horizontal(eta_deg, eta_convention: str | None, *, caller: str):
+    """Azimuths in the ``"horizontal"`` convention, whatever they came in.
+
+    ``None`` keeps the historical behaviour (the input already is
+    ``"horizontal"``) and warns, because the integrator's azimuths are not.
+    """
+    import warnings
+
+    import numpy as np
+
+    eta = np.asarray(eta_deg, dtype=np.float64)
+    if eta_convention is None:
+        warnings.warn(
+            f"{caller}: eta_convention not given; azimuths are taken as measured "
+            "from +y (horizontal). Azimuths from midas_integrate_v2 / Channel / "
+            "ReducedFrame are measured from +z: pass eta_convention='midas' for "
+            "those, or eta_convention='horizontal' to silence this.",
+            UserWarning, stacklevel=3)
+        return eta
+    if eta_convention not in ETA_CONVENTIONS:
+        raise ValueError(
+            f"eta_convention must be one of {ETA_CONVENTIONS}, got {eta_convention!r}")
+    return eta if eta_convention == "horizontal" else eta + 90.0
 
 
 # ---------------------------------------------------------------- fit outputs

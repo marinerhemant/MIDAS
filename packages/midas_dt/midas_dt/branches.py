@@ -56,7 +56,7 @@ from .conventions import (
 )
 from .peakfit import fit_lineout
 from .recon import Reconstruction, reconstruct
-from .sinogram import SinogramStack
+from .sinogram import SinogramStack, collapse_eta
 
 __all__ = ["BranchResult", "run_fit_then_recon", "run_recon_then_fit", "compare"]
 
@@ -97,7 +97,7 @@ def run_fit_then_recon(
     *,
     weighting: str = "intensity",
     outputs: tuple[str, ...] = FIT_OUTPUT_NAMES,
-    shift: float = 0.0,
+    shift: float | None = None,
     n_cpus: int = 8,
     **recon_kw,
 ) -> BranchResult:
@@ -118,17 +118,24 @@ def run_fit_then_recon(
 
     n_eta, n_r = stack.bin_shape
     ch = stack.channel
-    radii = np.linspace(ch.r_min, ch.r_max, n_r)
+    radii = ch.radii()
 
     # Fit every (omega, translation) lineout, eta-collapsed.
-    inten = stack.intensity.reshape(n_eta, n_r, stack.n_omega, stack.n_translations)
-    lineouts = inten.sum(axis=0)                     # (n_r, n_omega, n_trans)
+    lineouts, _ = stack.lineout_sinograms()          # (n_r, n_omega, n_trans)
+    covered = np.isfinite(lineouts).all(axis=(1, 2))
+    if covered.sum() < 5:
+        raise ValueError(
+            f"only {int(covered.sum())} radial bins of {ch.label} are on the "
+            "detector; narrow the radius window")
+    if not covered.all():
+        log.warning("%d of %d radial bins of %s are off the detector and are "
+                    "left out of the fit", int((~covered).sum()), n_r, ch.label)
 
     n_out = len(FIT_OUTPUT_NAMES)
     par = np.zeros((n_out, stack.n_omega, stack.n_translations))
     for i in range(stack.n_omega):
         for j in range(stack.n_translations):
-            f = fit_lineout(radii, lineouts[:, i, j], n_peaks=ch.n_peaks,
+            f = fit_lineout(radii[covered], lineouts[covered, i, j], n_peaks=ch.n_peaks,
                             peak_centres=ch.peak_centres or None)
             par[:, i, j] = f.values[0]
     log.info("fitted %d projections for %s",
@@ -189,7 +196,7 @@ def run_recon_then_fit(
     stack: SinogramStack,
     *,
     outputs: tuple[str, ...] = FIT_OUTPUT_NAMES,
-    shift: float = 0.0,
+    shift: float | None = None,
     n_cpus: int = 8,
     mask_threshold: float | None = None,
     **recon_kw,
@@ -207,13 +214,20 @@ def run_recon_then_fit(
     rec = reconstruct(stack, shift=shift, n_cpus=n_cpus, **recon_kw)
     n_eta, n_r = rec.bin_shape
     ch = stack.channel
-    radii = np.linspace(ch.r_min, ch.r_max, n_r)
+    radii = ch.radii()
     size = rec.size
 
     maps = {n: np.full((size, size), np.nan) for n in outputs}
     idx = {n: fit_output_index(n) for n in outputs}
 
-    totals = rec.intensity.sum(axis=0)
+    # (n_r, X, X), coverage-aware; radii with no covered azimuth are NaN.
+    lineouts = collapse_eta(rec.intensity.reshape(n_eta, n_r, size, size), axis=0)
+    covered = np.isfinite(lineouts).all(axis=(1, 2))
+    if covered.sum() < 5:
+        raise ValueError(
+            f"only {int(covered.sum())} radial bins of {ch.label} were "
+            "reconstructed; narrow the radius window")
+    totals = lineouts[covered].sum(axis=0)
     thr = (mask_threshold if mask_threshold is not None
            else float(np.nanpercentile(totals, 60)))
     fitted = 0
@@ -221,8 +235,8 @@ def run_recon_then_fit(
         for ix in range(size):
             if totals[iy, ix] <= thr:
                 continue
-            pattern = rec.voxel_pattern(iy, ix).sum(axis=0)   # collapse eta
-            f = fit_lineout(radii, pattern, n_peaks=ch.n_peaks,
+            pattern = lineouts[covered, iy, ix]
+            f = fit_lineout(radii[covered], pattern, n_peaks=ch.n_peaks,
                             peak_centres=ch.peak_centres or None)
             for n in outputs:
                 maps[n][iy, ix] = f.values[0, idx[n]]

@@ -64,6 +64,8 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.sparse import coo_matrix
 
+from .conventions import eta_to_horizontal
+
 __all__ = [
     "LadderResult",
     "UniaxialODFModel",
@@ -107,7 +109,8 @@ def normalisation_c_l(n_l: int) -> np.ndarray:
     return np.sqrt((2 * np.arange(0, 2 * n_l, 2) + 1) / (4 * np.pi))
 
 
-def fibre_cos_theta(two_theta_deg, eta_rad) -> np.ndarray:
+def fibre_cos_theta(two_theta_deg, eta_rad, *,
+                    eta_convention: str | None = None) -> np.ndarray:
     """``cos(Theta)`` between the scattering vector and the **rotation axis**.
 
     For the standard DT geometry -- beam along lab x, rotation about lab z,
@@ -122,6 +125,12 @@ def fibre_cos_theta(two_theta_deg, eta_rad) -> np.ndarray:
         \\hat n_s \\cdot \\hat z = \\cos\\theta \\sin\\eta
 
     Returns ``(n_eta, n_ring)`` for 1-D inputs.
+
+    ``eta_convention`` says where ``eta_rad`` is measured from:
+    ``"horizontal"`` (from +y, the formula above) or ``"midas"`` (from +z, what
+    the integrator and :class:`~midas_dt.channels.Channel` report).  ``None``
+    keeps the formula above and warns.  See
+    :func:`~midas_dt.conventions.eta_to_horizontal`.
 
     Notes
     -----
@@ -138,7 +147,8 @@ def fibre_cos_theta(two_theta_deg, eta_rad) -> np.ndarray:
     loading geometry before reading a null from this as "no texture".
     """
     th = np.radians(np.asarray(two_theta_deg, dtype=float)) / 2.0
-    eta = np.asarray(eta_rad, dtype=float)
+    eta = np.radians(eta_to_horizontal(np.degrees(np.asarray(eta_rad, dtype=float)),
+                                       eta_convention, caller="fibre_cos_theta"))
     return np.cos(th)[None, :] * np.sin(eta)[:, None]
 
 

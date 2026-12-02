@@ -81,7 +81,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-peaks", type=int, default=1)
 
     p.add_argument("--shift", type=float, default=None,
-                   help="rotation-axis offset in px; estimated from the data if omitted")
+                   help="engine axis shift, ceil(n_translations/2) - axis_column; "
+                        "estimated from the data if omitted")
     p.add_argument("--variance-samples", type=int, default=0,
                    help="Monte-Carlo samples for per-voxel sigma (0 = none)")
     p.add_argument("--frames", type=int, default=None,
@@ -143,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
 
     snake = False
     if not args.no_snake_detect:
-        profiles = inten.reshape(inten.shape[0], inten.shape[1], -1).sum(axis=2)
+        profiles = np.nansum(inten.reshape(inten.shape[0], inten.shape[1], -1), axis=2)
         snake, gain = detect_snake(profiles)
         print(f"snake detection: {'SNAKE' if snake else 'unidirectional'} (gain {gain:.2f})")
 

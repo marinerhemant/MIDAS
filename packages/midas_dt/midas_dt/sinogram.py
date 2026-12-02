@@ -25,9 +25,60 @@ import numpy as np
 from .channels import Channel
 from .conventions import ScanKnownLimits, unsnake
 
-__all__ = ["SinogramStack", "assemble"]
+__all__ = ["SinogramStack", "assemble", "collapse_eta", "empty_bins"]
 
 log = logging.getLogger(__name__)
+
+
+def collapse_eta(values, variance=None, *, axis: int = 0):
+    """Collapse the azimuthal axis, allowing for bins the detector does not cover.
+
+    Each ``(eta, R)`` bin holds the MEAN over its pixels, and a bin with no
+    pixel (off the detector, masked, in a module gap) is NaN.  A plain sum then
+    returns NaN, and ``nansum`` silently returns less intensity wherever less of
+    the ring is on the detector.  This returns ``mean over covered bins * n_eta``,
+    which equals the plain sum when every bin is covered and stays on the same
+    scale when some are not.  Radii with no covered bin at all are NaN.
+
+    With *variance* returns ``(values, variance)``.
+    """
+    v = np.asarray(values, dtype=np.float64)
+    ok = np.isfinite(v)
+    n_eta = v.shape[axis]
+    n_ok = ok.sum(axis=axis)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        scale = np.where(n_ok > 0, n_eta / np.maximum(n_ok, 1), np.nan)
+    total = np.where(ok, v, 0.0).sum(axis=axis) * scale
+    if variance is None:
+        return total
+    var = np.asarray(variance, dtype=np.float64)
+    var_total = np.where(ok & np.isfinite(var), var, 0.0).sum(axis=axis) * scale ** 2
+    return total, var_total
+
+
+def empty_bins(intensity) -> np.ndarray:
+    """Boolean ``(n_bins,)``: bins with no finite value at all.
+
+    A bin with no detector coverage is NaN in every projection; callers
+    reconstruct it as zeros and return NaN.  A bin that is only PARTLY
+    non-finite means a bad frame or an unmasked bad pixel and raises: one such
+    value destroys the whole bin (and, in the gridrec engine, its partner).
+    """
+    finite = np.isfinite(np.asarray(intensity))
+    axes = tuple(range(1, finite.ndim))
+    empty = ~finite.any(axis=axes)
+    partial = ~finite.all(axis=axes) & ~empty
+    if partial.any():
+        bad = np.flatnonzero(partial)
+        raise ValueError(
+            f"{bad.size} sinogram bin(s) are partly non-finite (first: bin "
+            f"{int(bad[0])}, {int((~finite[bad[0]]).sum())} values). A bin with "
+            "no detector coverage is NaN everywhere; a partly NaN one means a "
+            "bad frame or an unmasked bad pixel. Fix or mask it before "
+            "reconstructing.")
+    if empty.all():
+        raise ValueError("every sinogram bin is non-finite: nothing to reconstruct")
+    return empty
 
 
 @dataclass
@@ -80,6 +131,16 @@ class SinogramStack:
     @property
     def sigma(self) -> np.ndarray:
         return np.sqrt(self.variance)
+
+    def lineout_sinograms(self):
+        """Eta-collapsed ``(intensity, variance)``, each ``(n_r, n_omega, n_trans)``.
+
+        Coverage-aware: see :func:`collapse_eta`.
+        """
+        n_eta, n_r = self.bin_shape
+        shape = (n_eta, n_r, self.n_omega, self.n_translations)
+        return collapse_eta(self.intensity.reshape(shape),
+                            self.variance.reshape(shape), axis=0)
 
     def bin_index(self, eta_bin: int, r_bin: int) -> int:
         """Flat bin index for an (eta, r) pair, matching the assembly order."""
