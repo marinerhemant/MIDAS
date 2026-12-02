@@ -66,10 +66,14 @@ __all__ = [
     "extinction_length_um",
     "kinematical_path_limit_um",
     "laue_extinction_factor",
+    "laue_extinction_factor_closed_form",
     "laue_kinematical_path_limit_um",
+    "mosaic_extinction_factor",
     "primary_extinction_factor",
     "refraction_shift_deg",
     "susceptibility_chi0",
+    "white_beam_extinction_factor",
+    "white_beam_extinction_factor_torch",
 ]
 
 #: Classical electron radius in Angstrom (2.8179403262 fm).
@@ -358,3 +362,214 @@ def refraction_shift_deg(chi0, two_theta_deg):
         mag = torch.abs(c)
         return torch.rad2deg(mag / torch.sin(torch.deg2rad(tt)))
     return math.degrees(abs(chi0) / math.sin(math.radians(float(two_theta_deg))))
+
+
+def laue_extinction_factor_closed_form(path_um, extinction_length_um):
+    """:func:`laue_extinction_factor` in closed form, numpy only (no quadrature).
+
+    ``R(A) = (1/2A) int_0^{2A} J0 = itj0y0(2A)[0] / (2A)`` with ``A = pi path / Lambda``
+    (scipy's ``itj0y0`` is the integral of J0). Agrees with the quadrature function to 1e-12 (see the tests) and costs a
+    few hundred ns per element however large ``A`` is, which is what a ray tracer with millions of rays needs. Not
+    differentiable: use :func:`laue_extinction_factor` with torch tensors when a gradient is needed.
+    """
+    import numpy as np
+    from scipy.special import itj0y0
+
+    A = math.pi * np.asarray(path_um, dtype=np.float64) / np.asarray(extinction_length_um, dtype=np.float64)
+    x = 2.0 * A
+    out = np.ones(np.broadcast(x).shape, dtype=np.float64)
+    big = np.abs(x) > 1e-8
+    out[big] = itj0y0(x[big])[0] / x[big]
+    return float(out) if out.ndim == 0 else out
+
+
+_MOSAIC_TABLES: dict = {}
+_MOSAIC_LOG10_MIN, _MOSAIC_LOG10_MAX, _MOSAIC_N = -9.0, 9.0, 4001
+
+
+def _darwin_fraction(geometry: str, sigma_t):
+    """Fraction of the beam diffracted by a mosaic slab, Darwin energy transfer, for ``sigma T``
+    (reflectivity per unit path times path)."""
+    import numpy as np
+
+    if geometry == "laue":
+        return -0.5 * np.expm1(-2.0 * sigma_t)
+    return sigma_t / (1.0 + sigma_t)
+
+
+def mosaic_extinction_factor(x, geometry: str = "laue"):
+    """Secondary-extinction factor of a Gaussian mosaic crystal, ``y_s(x)``.
+
+    A beam of fixed wavelength meets, at each deflection ``D`` from the Bragg condition, the blocks whose orientation puts them
+    on it: reflectivity per unit path ``sigma(D) = Q W(D)`` with ``W`` the Gaussian of the block orientations (standard
+    deviation ``eta``) and ``Q = r_e^2 lambda^3 |F|^2 C^2 / (V^2 sin 2 theta)`` (the kinematical integrated reflectivity per
+    unit path). The Darwin energy-transfer equations over a path ``T`` give a diffracted fraction ``f(sigma T)``:
+    ``(1 - exp(-2 sigma T)) / 2`` for a symmetric Laue slab, ``sigma T / (1 + sigma T)`` for a symmetric Bragg slab. The
+    factor multiplying the kinematical integrated intensity is
+
+        y_s(x) = (1 / (x sqrt(2 pi))) int du f(x exp(-u^2 / 2)),      x = Q T / (sqrt(2 pi) eta).
+
+    ``y_s -> 1`` for ``x -> 0`` (loss ``x / sqrt(2)``) and ``-> 0`` for large ``x``. Integrating over the deflection at fixed
+    wavelength is, for white radiation at fixed direction, the integral over wavelength with the Jacobian ``lambda cot theta``
+    already in the kinematical white-beam intensity, so the same factor applies to a polychromatic ray (the ``Q`` here is
+    for the ray's own wavelength). Limits: two-beam, symmetric geometry, Gaussian mosaic, one mean path, no absorption inside
+    the equations (apply it separately), no multiple diffraction. Tabulated on a log grid (1e-9 to 1e9) and interpolated
+    (relative error about 1e-5, tested against the ODEs to 2e-5); numpy only.
+    """
+    import numpy as np
+
+    if geometry not in ("laue", "bragg"):
+        raise ValueError("geometry must be 'laue' or 'bragg'")
+    if geometry not in _MOSAIC_TABLES:
+        trapz = getattr(np, "trapezoid", None) or np.trapz
+        logx = np.linspace(_MOSAIC_LOG10_MIN, _MOSAIC_LOG10_MAX, _MOSAIC_N)
+        u = np.arange(-14.0, 14.0 + 1e-9, 0.004)
+        g = np.exp(-0.5 * u * u)
+        y = np.empty_like(logx)
+        for lo in range(0, len(logx), 200):
+            xs = 10.0 ** logx[lo:lo + 200, None]
+            y[lo:lo + 200] = trapz(_darwin_fraction(geometry, xs * g[None, :]), u, axis=1) / (
+                xs[:, 0] * math.sqrt(2.0 * math.pi))
+        _MOSAIC_TABLES[geometry] = (logx, y)
+    logx, y = _MOSAIC_TABLES[geometry]
+    xa = np.asarray(x, dtype=np.float64)
+    out = np.empty(xa.shape, dtype=np.float64)
+    small = xa < 10.0 ** _MOSAIC_LOG10_MIN
+    out[small] = 1.0 - xa[small] / math.sqrt(2.0)
+    big = ~small
+    out[big] = np.interp(np.log10(np.minimum(xa[big], 10.0 ** _MOSAIC_LOG10_MAX)), logx, y)
+    return float(out) if out.ndim == 0 else out
+
+
+def white_beam_extinction_factor(
+    structure_factor_sq,
+    *,
+    unit_cell_volume_A3,
+    wavelength_A,
+    theta_deg,
+    sigma_share=0.5,
+    pi_share=0.5,
+    block_um=None,
+    mosaic_sigma_rad=None,
+    path_um=None,
+    geometry: str = "laue",
+):
+    """Extinction factor of reflections in a crystal of perfect blocks and/or a mosaic (numpy arrays or scalars).
+
+    Primary: blocks of thickness ``block_um`` give :func:`laue_extinction_factor_closed_form` with the Pendelloesung length
+    of each reflection. Secondary: a Gaussian mosaic of standard deviation ``mosaic_sigma_rad`` and mean path ``path_um``
+    gives :func:`mosaic_extinction_factor` with ``Q`` multiplied by the primary factor when blocks are also given
+    (the Becker-Coppens construction). The two polarisation states are separate (``C = 1`` for sigma, ``|cos 2 theta|`` for
+    pi) and averaged with the weights ``sigma_share`` and ``pi_share * cos^2(2 theta)``, the shares of the incident intensity
+    scattered into each state (``sigma_share + pi_share = 1``; 0.5 each for an unpolarised beam).
+
+    ``structure_factor_sq`` is ``|F|^2`` in electrons^2 per cell (anomalous terms and Debye-Waller factor included),
+    ``wavelength_A`` in Angstrom, ``theta_deg`` the Bragg angle. Returns the multiplier of the kinematical intensity (1 = no
+    loss). Needs at least one of ``block_um`` and ``mosaic_sigma_rad`` with ``path_um``.
+    """
+    import numpy as np
+
+    if block_um is None and mosaic_sigma_rad is None:
+        raise ValueError("give block_um (primary) and/or mosaic_sigma_rad with path_um (secondary)")
+    if (mosaic_sigma_rad is None) != (path_um is None):
+        raise ValueError("mosaic_sigma_rad and path_um go together")
+    F2, lam, th = (np.asarray(v, dtype=np.float64) for v in (structure_factor_sq, wavelength_A, theta_deg))
+    th_r = np.deg2rad(th)
+    c2 = np.abs(np.cos(2.0 * th_r))
+    F = np.sqrt(np.maximum(F2, 1e-24))
+    V = float(unit_cell_volume_A3)
+
+    def state(C):
+        C = np.maximum(C, 1e-9)
+        yp = np.ones(np.broadcast(F2, lam, th).shape)
+        if block_um is not None:
+            # the array form of extinction_length_um (which takes scalars or torch tensors)
+            Lam = math.pi * V * np.cos(th_r) / (CLASSICAL_ELECTRON_RADIUS_A * lam * F * C) / _A_PER_UM
+            yp = laue_extinction_factor_closed_form(float(block_um), Lam)
+        y = yp
+        if mosaic_sigma_rad is not None:
+            q = (CLASSICAL_ELECTRON_RADIUS_A ** 2 * lam ** 3 * F2 * C ** 2
+                 / (V ** 2 * np.maximum(np.sin(2.0 * th_r), 1e-9)))          # 1 / Angstrom
+            x = q * yp * (float(path_um) * _A_PER_UM) / (math.sqrt(2.0 * math.pi) * float(mosaic_sigma_rad))
+            y = yp * mosaic_extinction_factor(x, geometry)
+        return y
+
+    w_sig = np.asarray(sigma_share, dtype=np.float64)
+    w_pi = np.asarray(pi_share, dtype=np.float64) * c2 ** 2
+    tot = np.maximum(w_sig + w_pi, 1e-300)
+    out = (w_sig * state(np.ones_like(c2)) + w_pi * state(c2)) / tot
+    return float(out) if np.ndim(out) == 0 else out
+
+
+_TORCH_TABLES: dict = {}
+_BLOCK_A_MAX, _BLOCK_STEP = 400.0, 0.001
+
+
+def _torch_tables(device):
+    """``R(A)`` on a linear grid and ``y_s`` on the log grid, built once per device from the numpy functions."""
+    import numpy as np
+    import torch
+
+    key = str(device)
+    if key not in _TORCH_TABLES:
+        A = np.arange(0.0, _BLOCK_A_MAX + _BLOCK_STEP, _BLOCK_STEP)
+        R = laue_extinction_factor_closed_form(A / math.pi, 1.0)
+        logx = np.linspace(_MOSAIC_LOG10_MIN, _MOSAIC_LOG10_MAX, _MOSAIC_N)
+        ys = [mosaic_extinction_factor(10.0 ** logx, g) for g in ("laue", "bragg")]
+        _TORCH_TABLES[key] = (torch.as_tensor(R, dtype=torch.float64, device=device),
+                              torch.as_tensor(np.stack(ys), dtype=torch.float64, device=device))
+    return _TORCH_TABLES[key]
+
+
+def white_beam_extinction_factor_torch(structure_factor_sq, *, unit_cell_volume_A3, wavelength_A, theta_rad,
+                                       sigma_share, pi_share, block_um, mosaic_sigma_rad, path_um, bragg):
+    """:func:`white_beam_extinction_factor` for torch tensors, with every setting per element (for batched ray tracers).
+
+    ``block_um`` and ``mosaic_sigma_rad`` are tensors (or scalars) where a value ``<= 0`` means "no primary" or "no
+    secondary" extinction for that element; ``path_um`` is read only where there is a mosaic, ``bragg`` (bool) selects the
+    slab geometry per element. The block factor comes from a table of :func:`laue_extinction_factor_closed_form` (step
+    0.001 in ``A = pi t / Lambda`` up to 400, ``1/(2A)`` beyond, where the true value still oscillates by a few per cent
+    around it); the mosaic factor from the table of :func:`mosaic_extinction_factor`. Agrees with the numpy function to
+    1e-6 below ``A = 400`` (tested). Runs on the tensors' device.
+    """
+    import torch
+
+    F2 = structure_factor_sq.to(torch.float64)
+    dev = F2.device
+    R_tab, y_tab = _torch_tables(dev)
+
+    def ten(v, dtype=torch.float64):
+        return torch.broadcast_to(torch.as_tensor(v, dtype=dtype, device=dev), F2.shape)
+
+    lam, th = ten(wavelength_A), ten(theta_rad)
+    block, eta, path = ten(block_um), ten(mosaic_sigma_rad), ten(path_um)
+    kind = ten(bragg, torch.long)
+    V = float(unit_cell_volume_A3)
+    c2 = torch.cos(2.0 * th).abs()
+    F = torch.sqrt(F2.clamp_min(1e-24))
+    has_block, has_mosaic = block > 0, eta > 0
+
+    def state(C):
+        C = C.clamp_min(1e-9)
+        Lam = math.pi * V * torch.cos(th) / (CLASSICAL_ELECTRON_RADIUS_A * lam * F * C) / _A_PER_UM
+        A = math.pi * block.clamp_min(0.0) / Lam
+        u = (A / _BLOCK_STEP).clamp(max=R_tab.numel() - 1.000001)
+        i = u.floor().long()
+        yp = R_tab[i] * (1 - (u - i)) + R_tab[i + 1] * (u - i)
+        yp = torch.where(A > _BLOCK_A_MAX, 0.5 / A.clamp_min(1.0), yp)
+        yp = torch.where(has_block, yp, torch.ones_like(yp))
+        q = (CLASSICAL_ELECTRON_RADIUS_A ** 2 * lam ** 3 * F2 * C ** 2
+             / (V ** 2 * torch.sin(2.0 * th).clamp_min(1e-9)))
+        x = q * yp * path * _A_PER_UM / (math.sqrt(2.0 * math.pi) * eta.clamp_min(1e-30))
+        x = torch.where(has_mosaic, x, torch.zeros_like(x))
+        lx = torch.log10(x.clamp(10.0 ** _MOSAIC_LOG10_MIN, 10.0 ** _MOSAIC_LOG10_MAX))
+        v = ((lx - _MOSAIC_LOG10_MIN) / (_MOSAIC_LOG10_MAX - _MOSAIC_LOG10_MIN) * (_MOSAIC_N - 1)).clamp(
+            0.0, _MOSAIC_N - 1.000001)
+        j = v.floor().long()
+        ys = y_tab[kind, j] * (1 - (v - j)) + y_tab[kind, j + 1] * (v - j)
+        ys = torch.where(x < 10.0 ** _MOSAIC_LOG10_MIN, 1.0 - x / math.sqrt(2.0), ys)
+        return yp * torch.where(has_mosaic, ys, torch.ones_like(ys))
+
+    w_sig = ten(sigma_share)
+    w_pi = ten(pi_share) * c2 ** 2
+    return (w_sig * state(torch.ones_like(c2)) + w_pi * state(c2)) / (w_sig + w_pi).clamp_min(1e-300)
