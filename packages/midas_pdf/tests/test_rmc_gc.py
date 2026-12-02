@@ -169,8 +169,8 @@ def test_gc_rmc_recovers_target_atom_count():
     res = rmc_refine(
         sc, r_grid, G_target,
         moves=[DisplaceMove(sigma_A=0.02),
-               RemoveMove(species="X"),
-               InsertMove(species="X")],
+               RemoveMove(species="Ni"),
+               InsertMove(species="Ni")],
         n_moves=3000, u_iso=0.005, r_max_pairs=L / 2 + 1,
         temperature=0.5, chemical_potential=0.0,
         min_distance_A=1.5, seed=42,

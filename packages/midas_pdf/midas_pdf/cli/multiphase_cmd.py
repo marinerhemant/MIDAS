@@ -116,6 +116,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "n_phases": len(crystals),
         "fitted": res.fitted,
         "uncertainty": res.uncertainty,
+        "amplitude_fractions": res.amplitude_fractions,
+        "undetermined": res.undetermined,
+        "hessian_positive_definite": res.hessian_positive_definite,
         "chi2_reduced": res.chi2_reduced,
         "final_loss": res.loss_history[-1] if res.loss_history else None,
     }

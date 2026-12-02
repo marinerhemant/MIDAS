@@ -92,6 +92,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         init_shell_thickness_A=args.shell_thickness,
         steps=args.steps,
         lr=args.lr,
+        pin_geometry=args.pin_geometry,
     )
 
     payload = {
@@ -103,6 +104,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "pin_geometry": bool(args.pin_geometry),
         "fitted": res.fitted,
         "uncertainty": res.uncertainty,
+        "undetermined": res.undetermined,
+        "fixed": res.fixed,
+        "hessian_positive_definite": res.hessian_positive_definite,
         "chi2_reduced": res.chi2_reduced,
         "volume_fractions": {"core": res.volume_fractions[0],
                               "shell": res.volume_fractions[1]},

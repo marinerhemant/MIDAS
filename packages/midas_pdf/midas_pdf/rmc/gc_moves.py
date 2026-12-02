@@ -26,6 +26,8 @@ where ΔU = χ²_new − χ²_old plays the role of the potential energy.
 """
 from __future__ import annotations
 
+import warnings
+
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -37,11 +39,14 @@ import torch
 class InsertMove:
     """Propose inserting an atom of the given species at a random location.
 
+    ``species=None`` (default) means the cell's only species; a cell holding
+    several needs it named.
+
     The trial position is drawn uniformly in the supercell (fractional in
     [0, 1)³). ``min_distance_A`` is enforced by the Metropolis step, not
     here.
     """
-    species: str = "X"
+    species: Optional[str] = None
     rng: Optional[torch.Generator] = None
 
     def propose(self, supercell) -> Tuple[str, torch.Tensor]:
@@ -49,7 +54,14 @@ class InsertMove:
         g = self.rng
         frac = torch.rand(3, generator=g, dtype=torch.float64)
         cart = frac @ supercell.cell
-        return self.species, cart
+        species = self.species
+        if species is None:
+            present = sorted(set(supercell.species))
+            if len(present) != 1:
+                raise ValueError(
+                    f"InsertMove needs species= for a cell holding {present}")
+            species = present[0]
+        return species, cart
 
 
 @dataclass
@@ -157,7 +169,10 @@ def grand_canonical_metropolis_step(
             return result                       # can't shrink below 1 atom
         try:
             i_remove = move.propose(supercell)
-        except RuntimeError:
+        except RuntimeError as exc:
+            # Rejected, but say so: a species that was never in the cell would
+            # otherwise make every removal a silent no-op.
+            warnings.warn(str(exc), RuntimeWarning, stacklevel=2)
             return result
 
         keep = torch.ones(N, dtype=torch.bool)

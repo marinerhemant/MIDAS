@@ -26,11 +26,24 @@ Consequences (the point of the module):
 
 * the isotropic PDF (m = 0) sees only the volumetric strain tr(eps)/3 and is
   exactly blind to the 5 deviatoric components;
-* azimuthal slicing on one detector restores the in-detector-plane components
-  (e22, e33, e23 for beam along x);
+* azimuthal slicing on one detector (beam along x, theta = 0) determines three
+  combinations: e23, e22 - e33, and one mixture of e22 + e33 with e11.  So e23
+  and e22 - e33 are determinable, but e22 and e33 separately are not: the strain
+  e11 = 1, e22 = e33 = -1/(2m+2) leaves every slice unchanged to first order;
 * sample tilts (or large scattering angles) bring the beam-direction
   components in -- the full tensor becomes determinable, and the Fisher /
   CRLB machinery here prices each component before any measurement exists.
+
+Determinability
+---------------
+At first order the response of slice d to strain is ``g(r) * tr(M_d eps)`` with
+``M_d = <W n n^T> = (I + 2m q_d q_d^T) / (2m + 3)``, so the blind strain
+directions follow from the probe geometry alone.  :func:`strain_crlb` and
+:func:`recover_strain` take them from this exact expression.  The finite
+quadrature breaks it slightly, giving blind directions a small spurious
+information (relative Fisher eigenvalue up to ~1e-3 for sharp kernels and
+``n_quad`` ~ 100) that overlaps genuinely weak directions, so no eigenvalue
+cut on the numerical Fisher matrix can separate the two.
 
 Strain convention: Voigt order ``(e11, e22, e33, e23, e13, e12)``, sample
 frame, beam along +x, detector plane y-z (eta measured from +z toward +y).
@@ -38,6 +51,7 @@ All tensors are float64 (package convention).
 """
 from __future__ import annotations
 
+import warnings
 from typing import Dict, Optional, Sequence
 
 import numpy as np
@@ -105,6 +119,41 @@ def _scaled_lattice(lat: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     """Scale cell lengths by ``s`` (angles unchanged) -- scales all pair
     distances by exactly ``s`` in any crystal system."""
     return torch.cat([lat[:3] * s, lat[3:]])
+
+
+_VOIGT_NAMES = ("e11", "e22", "e33", "e23", "e13", "e12")
+# Singular values of the geometry matrix below this fraction of the largest are
+# exact zeros (round-off, including float32 probe directions, is <~ 1e-7).  A
+# real tilt or Bragg angle of 0.01 deg already gives ~1e-4.
+_GEOMETRY_RTOL = 1e-6
+
+
+def _geometry_basis(qhats: torch.Tensor, kernel_m: float) -> torch.Tensor:
+    """(6, g) orthonormal Voigt basis of the strain directions that the probe
+    geometry can see at all (continuum kernel, first order in strain)."""
+    q = torch.as_tensor(qhats, dtype=_DT).detach().reshape(-1, 3)
+    q = q / q.norm(dim=-1, keepdim=True)
+    m = float(kernel_m)
+    M = (torch.eye(3, dtype=_DT) + 2.0 * m * q[:, :, None] * q[:, None, :]) \
+        / (2.0 * m + 3.0)                                   # (D, 3, 3)
+    A = torch.stack([M[:, 0, 0], M[:, 1, 1], M[:, 2, 2],
+                     2.0 * M[:, 1, 2], 2.0 * M[:, 0, 2], 2.0 * M[:, 0, 1]],
+                    dim=1)                                  # (D, 6)
+    _, S, Vh = torch.linalg.svd(A, full_matrices=False)
+    return Vh[S > _GEOMETRY_RTOL * S.max()].T
+
+
+def _determinability(basis: torch.Tensor, null_tol: float):
+    """Complement of ``basis`` (6, k): blind directions, each component's
+    squared projection onto them, and the determinable mask."""
+    k = basis.shape[1]
+    if k:
+        U = torch.linalg.svd(basis, full_matrices=True)[0]
+        blind = U[:, k:]
+    else:
+        blind = torch.eye(6, dtype=_DT)
+    null_proj = (blind ** 2).sum(dim=1)
+    return blind, null_proj, null_proj <= null_tol
 
 
 def sliced_gr_stack(
@@ -184,34 +233,56 @@ def strain_crlb(
     *,
     sigma_G: float = 0.02,
     rank_rtol: float = 1e-9,
+    kernel_m: int = 8,
+    null_tol: float = 1e-6,
     **kwargs,
 ) -> Dict[str, object]:
     """Cramer--Rao analysis of the 6 strain components.
 
-    Returns eigenvalues of the Fisher matrix, its effective rank (number of
-    determinable strain directions), per-component CRLB in microstrain for the
-    determinable subspace (pseudo-inverse), and the blind directions.
+    The determinable subspace is the set of directions the probe geometry can
+    see (see the module notes), minus any whose Fisher eigenvalue within that
+    set is below ``rank_rtol`` times the largest.
+
+    A component is determinable when its squared projection onto the blind
+    directions is at most ``null_tol``; otherwise its CRLB is ``inf``.  With the
+    exact geometry a determinable component projects at round-off level, while a
+    real ambiguity is finite (e22 and e33 against e11 on one detector:
+    ``~1/(2m+2)^2``, 3e-3 at m = 8), so the default is insensitive over many
+    decades.  Raising ``null_tol`` above that reports such components with a
+    CRLB that ignores the blind direction; they are then biased by about
+    ``sqrt(null_projection)`` times the unmeasured strain along it.
+
+    Returns ``fisher`` and its ``eigenvalues`` (as computed with the finite
+    quadrature), ``rank`` (number of determinable directions),
+    ``per_component_ue``, ``blind_directions``, ``null_projection``,
+    ``determined`` (6, bool) and ``undetermined_components`` (names).
     """
     F = strain_fisher(crystal_tensor, r, pairs, qhats, sigma_G=sigma_G,
-                      **kwargs)
-    evals, evecs = torch.linalg.eigh(F)
-    rank = int((evals > evals.max() * rank_rtol).sum())
-    Finv = torch.linalg.pinv(F, rtol=rank_rtol)
+                      kernel_m=kernel_m, **kwargs)
+    evals = torch.linalg.eigvalsh(F)
+    basis = _geometry_basis(qhats, kernel_m)                # (6, g)
+    lam, V = torch.linalg.eigh(basis.T @ F @ basis)
+    keep = lam > evals.max() * rank_rtol
+    basis = basis @ V[:, keep]                              # (6, rank)
+    rank = int(keep.sum())
+    Finv = (basis / lam[keep]) @ basis.T
     per_comp_ue = 1e6 * torch.sqrt(torch.diag(Finv).clamp(min=0.0))
-    blind = evecs[:, evals <= evals.max() * rank_rtol]
-    # a component with any weight in the null space is NOT determinable on its
-    # own -- the pinv diagonal would misleadingly report a small (subspace-
-    # restricted) value, so mark it unbounded instead.
-    null_proj = (blind ** 2).sum(dim=1)
-    per_comp_ue = torch.where(null_proj > 1e-6,
-                              torch.full_like(per_comp_ue, float("inf")),
-                              per_comp_ue)
+    # a component with weight in the blind space is NOT determinable on its
+    # own -- the restricted inverse would misleadingly report a small value,
+    # so mark it unbounded instead.
+    blind, null_proj, determined = _determinability(basis, null_tol)
+    per_comp_ue = torch.where(determined, per_comp_ue,
+                              torch.full_like(per_comp_ue, float("inf")))
     return {
         "fisher": F,
         "eigenvalues": evals,
         "rank": rank,
-        "per_component_ue": per_comp_ue,     # inf-like large values = blind
+        "per_component_ue": per_comp_ue,     # inf = not determinable
         "blind_directions": blind,           # (6, 6-rank) Voigt-space basis
+        "null_projection": null_proj,
+        "determined": determined,
+        "undetermined_components": [
+            n for n, ok in zip(_VOIGT_NAMES, determined.tolist()) if not ok],
     }
 
 
@@ -227,13 +298,23 @@ def recover_strain(
     kernel_m: int = 8,
     n_quad: int = 128,
     rank_rtol: float = 1e-9,
+    null_tol: float = 1e-6,
     **pdf_kwargs,
 ) -> Dict[str, object]:
     """Gauss--Newton fit of the 6 Voigt strain components to sliced PDFs.
 
     The forward is nearly linear in strain at the 1e-3 level, so a few GN
-    steps converge; the pseudo-inverse confines updates to the determinable
-    subspace (blind directions stay at their initial value).
+    steps converge; updates are confined to the directions the probe geometry
+    can see (see the module notes), and within them ``rank_rtol`` cuts small
+    singular values of the Jacobian.  Blind directions stay at their initial
+    value.
+
+    ``strain`` always holds six finite numbers, but a component listed in
+    ``undetermined_components`` is **not a measurement**: it depends on the
+    initial value along the blind directions (a ``RuntimeWarning`` is raised).
+    ``strain_determined`` is the same vector with those components set to NaN;
+    ``determined``, ``null_projection``, ``blind_directions`` and ``rank`` are
+    as in :func:`strain_crlb`.  No uncertainty is returned.
     """
     eps = (torch.zeros(6, dtype=_DT) if strain_init is None
            else torch.as_tensor(strain_init, dtype=_DT).clone())
@@ -244,12 +325,35 @@ def recover_strain(
                                kernel_m=kernel_m, n_quad=n_quad,
                                **pdf_kwargs).reshape(-1)
 
+    basis = _geometry_basis(qhats, kernel_m)                # (6, g)
+    J = None
     for _ in range(n_iter):
         J = torch.func.jacfwd(f)(eps)
         resid = y - f(eps)
-        eps = eps + torch.linalg.pinv(J, rtol=rank_rtol) @ resid
+        eps = eps + basis @ (torch.linalg.pinv(J @ basis, rtol=rank_rtol)
+                             @ resid)
     resid = y - f(eps)
+    if J is None:                                           # n_iter = 0
+        J = torch.func.jacfwd(f)(eps)
+    # which directions the last step could actually move
+    _, S, Vh = torch.linalg.svd(J @ basis, full_matrices=False)
+    basis = basis @ Vh[S > rank_rtol * S.max()].T
+    blind, null_proj, determined = _determinability(basis, null_tol)
+    undetermined = [
+        n for n, ok in zip(_VOIGT_NAMES, determined.tolist()) if not ok]
+    if undetermined:
+        warnings.warn(
+            "recover_strain: the data do not determine "
+            f"{', '.join(undetermined)}; use 'strain_determined' (NaN there) "
+            "or strain_crlb to see why.", RuntimeWarning, stacklevel=2)
     return {
         "strain": eps,
         "residual_rms": float(resid.pow(2).mean().sqrt()),
+        "strain_determined": torch.where(
+            determined, eps, torch.full_like(eps, float("nan"))),
+        "determined": determined,
+        "undetermined_components": undetermined,
+        "rank": int(basis.shape[1]),
+        "blind_directions": blind,
+        "null_projection": null_proj,
     }

@@ -255,6 +255,45 @@ def pdffit_gr(
     return G_calc
 
 
+def _covariance_from_hessian(H: torch.Tensor, *, rcond: float = 1e-12):
+    """``cov = 2 H^-1`` of a chi^2 Hessian, with undetermined parameters marked.
+
+    A parameter is *undetermined* when its Hessian row is identically zero, when
+    it takes part in a direction whose eigenvalue (of the diagonally scaled
+    Hessian) is below ``rcond`` times the largest, or when its variance comes
+    out zero, negative or non-finite.  Its row and column of ``cov`` and its
+    sigma are NaN; it is never reported as 0.
+
+    Returns ``(sigma, cov, positive_definite)``.  ``positive_definite = False``
+    means the point is not a strict minimum, so treat the finite sigmas with
+    suspicion too.
+    """
+    H = 0.5 * (H.detach() + H.detach().T)
+    n = H.shape[0]
+    cov = torch.full((n, n), float("nan"), dtype=H.dtype)
+    positive_definite = False
+    keep = torch.isfinite(H.diagonal()) & (H != 0).any(dim=1)
+    idx = keep.nonzero().flatten()
+    if idx.numel():
+        sub = H[idx][:, idx]
+        if bool(torch.isfinite(sub).all()):
+            d = sub.diagonal().abs().sqrt()
+            d = torch.where(d > 0, d, torch.ones_like(d))
+            lam, V = torch.linalg.eigh(sub / torch.outer(d, d))
+            cut = rcond * lam.abs().max()
+            singular = lam.abs() <= cut
+            Vr = V[:, ~singular]
+            sub_cov = 2.0 * (Vr / lam[~singular]) @ Vr.T / torch.outer(d, d)
+            var = sub_cov.diagonal()
+            good = (((V[:, singular] ** 2).sum(dim=1) <= 1e-8)
+                    & torch.isfinite(var) & (var > 0))
+            gi = idx[good]
+            cov[gi[:, None], gi[None, :]] = sub_cov[good][:, good]
+            positive_definite = bool(keep.all()) and bool((lam > cut).all())
+    sigma = torch.sqrt(cov.diagonal())                    # NaN stays NaN
+    return sigma, cov, positive_definite
+
+
 class _RefineResult(dict):
     def __getattr__(self, name):
         try: return self[name]
@@ -275,6 +314,7 @@ def refine_structure(
     steps: int = 120,
     lr: float = 0.05,
     n_posterior_samples: int = 0,
+    q_max: Optional[float] = None,
 ) -> _RefineResult:
     """Error-aware small-box refinement of (cubic) lattice ``a``, isotropic
     displacement ``u_iso``, and ``scale`` against an observed ``G_obs``.
@@ -290,7 +330,25 @@ def refine_structure(
     **parameter uncertainties from the autograd Hessian** at the minimum
     (``cov = 2 H⁻¹``). Returns fitted values, 1σ uncertainties, the fit, χ²/ndof,
     and the loss history. (MVP: cubic cell, single shared U; extends to full DOF.)
+
+    ``uncertainty`` and ``cov`` are the **raw** Hessian values: they are right
+    only if ``sigma_obs`` is right and the r points are independent.  Two scaled
+    versions are returned next to them:
+
+    * ``uncertainty_chi2_scaled`` — raw sigma x ``sqrt(chi2_nu)``.
+    * ``uncertainty_scaled`` — raw sigma x ``sqrt(chi2_nu)`` x
+      ``sqrt(N / N_eff)``, where ``N_eff = (rmax - rmin) Qmax / pi`` is the
+      number of independent points of a G(r) transformed up to ``q_max``
+      (Å⁻¹).  ``N_eff`` is capped at ``N`` (a grid coarser than ``pi / Qmax``
+      is not deflated).  ``None`` unless ``q_max`` is given.
+
+    ``uncertainty_scale_factors`` holds the factors used, and ``undetermined``
+    lists the parameters whose variance is zero, negative or non-finite (NaN in
+    the scaled dictionaries).  Neither factor covers calibration, window or
+    model-choice terms.
     """
+    if q_max is not None and not (np.isfinite(q_max) and q_max > 0):
+        raise ValueError(f"q_max must be a positive number in 1/Å, got {q_max!r}")
     r_t = torch.as_tensor(r, dtype=torch.float64)
     G_t = torch.as_tensor(G_obs, dtype=torch.float64)
     w = (torch.ones_like(G_t) if sigma_obs is None
@@ -340,6 +398,7 @@ def refine_structure(
     # parameter uncertainties from the Hessian of chi2 (cov = 2 H^-1); the
     # structure-param sigmas are correctly marginalised over the nuisance bg.
     cov = None
+    H = None
     try:
         th_leaf = theta.detach().clone().requires_grad_(True)
         H = torch.autograd.functional.hessian(chi2, th_leaf)
@@ -353,6 +412,28 @@ def refine_structure(
         G_fit = model(theta)
         ndof = max(int(G_t.numel()) - theta.numel(), 1)
         chi2_red = float((w * (G_t - G_fit) ** 2).sum()) / ndof
+
+    # ------------ scaled uncertainties (additional outputs) -------------
+    if H is not None:
+        sig_ok, _, _ = _covariance_from_hessian(H)
+    else:
+        sig_ok = torch.full((theta.numel(),), float("nan"), dtype=torch.float64)
+    n_points = int(G_t.numel())
+    f_chi2 = float(np.sqrt(chi2_red))
+    factors = {"sqrt_chi2_reduced": f_chi2, "n_points": n_points,
+               "n_eff": None, "sqrt_n_over_neff": None}
+    uncert_chi2 = {k: float(sig_ok[i]) * f_chi2 for i, k in enumerate(names)}
+    uncert_scaled = None
+    if q_max is not None:
+        span = float(r_t.max() - r_t.min())
+        n_eff = min(span * float(q_max) / float(np.pi), float(n_points))
+        if n_eff <= 0:
+            raise ValueError("q_max scaling needs an r grid with a non-zero span")
+        f_corr = float(np.sqrt(n_points / n_eff))
+        factors.update(n_eff=n_eff, sqrt_n_over_neff=f_corr)
+        uncert_scaled = {k: v * f_corr for k, v in uncert_chi2.items()}
+    undetermined = [k for i, k in enumerate(names)
+                    if not np.isfinite(float(sig_ok[i]))]
 
     # ------------ Laplace posterior samples ------------------------------
     # Sample from N(θ_MAP, cov) and evaluate the model at each sample so
@@ -388,4 +469,8 @@ def refine_structure(
         chi2_reduced=chi2_red, loss=history[-1] if history else float("nan"),
         history=history, loss_history=history,
         posterior=posterior, cov=cov,
+        uncertainty_chi2_scaled=uncert_chi2,
+        uncertainty_scaled=uncert_scaled,
+        uncertainty_scale_factors=factors,
+        undetermined=undetermined,
     )

@@ -7,7 +7,9 @@ build a ``midas_hkls.Crystal`` for PDF refinement:
   * space group number (``_symmetry_int_tables_number`` or aliases)
   * atomic positions via the standard loop
     (``_atom_site_type_symbol``, ``_atom_site_fract_x/y/z``,
-    optional ``_atom_site_occupancy``, ``_atom_site_B_iso_or_equiv``)
+    optional ``_atom_site_occupancy``, ``_atom_site_B_iso_or_equiv`` or
+    ``_atom_site_U_iso_or_equiv``; U is converted as B = 8 pi^2 U, and B wins
+    where a row gives both)
 
 For richer CIF ingestion (partial occupancies with aliases, multiple
 loops, symmetry operators), delegate to :mod:`pymatgen` or
@@ -39,6 +41,14 @@ def _try_float(value: str) -> Union[float, str]:
         return float(_strip_esd(value))
     except ValueError:
         return value
+
+
+def _optional_float(value: str) -> Optional[float]:
+    """Numeric CIF value, or ``None`` for the placeholders ``.`` and ``?``."""
+    value = value.strip()
+    if value in (".", "?"):
+        return None
+    return float(_strip_esd(value))
 
 
 def _unquote(s: str) -> str:
@@ -264,8 +274,15 @@ def read_cif_to_crystal(path: Union[str, Path]):
         biso_key = "_atom_site_b_iso_or_equiv"
         occupancy = (float(_strip_esd(row[col[occ_key]]))
                       if occ_key in col else 1.0)
-        B_iso = (float(_strip_esd(row[col[biso_key]]))
-                  if biso_key in col else 0.0)
+        B_iso = (_optional_float(row[col[biso_key]])
+                  if biso_key in col else None)
+        uiso_key = "_atom_site_u_iso_or_equiv"
+        if B_iso is None and uiso_key in col:
+            U_iso = _optional_float(row[col[uiso_key]])
+            if U_iso is not None:
+                B_iso = 8.0 * np.pi ** 2 * U_iso
+        if B_iso is None:
+            B_iso = 0.0
         atoms.append(Atom(element=elem, fract=(fx, fy, fz),
                            occupancy=occupancy, B_iso=B_iso))
 

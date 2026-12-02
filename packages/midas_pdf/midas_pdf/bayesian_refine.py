@@ -14,10 +14,17 @@ Both routes are driven by the SAME forward-model callable as
 :func:`refine_structure`, so switching between MAP + Laplace, SVI, and
 NUTS is a one-line change in analysis code.
 
+Reproducibility: both samplers take ``seed`` (default 0), so the same call
+returns the same samples on the same machine and library versions.  The global
+torch / numpy / ``random`` states are restored afterwards.  ``seed=None`` draws
+from the caller's current state instead.  One seed is one realisation: repeat
+with several seeds before reading anything from where a posterior landed.
+
 Requires ``pyro-ppl`` (install with the ``[bayes]`` extra).
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Optional
 
@@ -29,6 +36,21 @@ __all__ = [
     "bayesian_refine_svi",
     "bayesian_refine_nuts",
 ]
+
+
+@contextlib.contextmanager
+def _seeded(seed: Optional[int]):
+    """Run a block with the RNGs pyro uses seeded, then restore them."""
+    if seed is None:
+        yield
+        return
+    from pyro.util import get_rng_state, set_rng_seed, set_rng_state
+    state = get_rng_state()
+    try:
+        set_rng_seed(int(seed))
+        yield
+    finally:
+        set_rng_state(state)
 
 
 # ---------------------------------------------------------------------------
@@ -109,18 +131,23 @@ def _build_pyro_model(
 
     param_names = ["a", "u_iso", "scale"] + [f"bg_{j}" for j in range(n_bg)]
 
+    # Every site is float64, like the data and the forward model: float32
+    # background coefficients crashed the matrix product when bg_order was set.
+    def _d(v):
+        return torch.tensor(float(v), dtype=torch.float64)
+
     def model():
         # smooth positive priors (LogNormal) avoid the HalfNormal boundary
         # instability seen in NUTS trajectories near u_iso = 0 / scale = 0
-        a       = pyro.sample("a",     dist.Normal(init["a"], priors["a"]))
+        a       = pyro.sample("a",     dist.Normal(_d(init["a"]), _d(priors["a"])))
         u_iso   = pyro.sample("u_iso", dist.LogNormal(
-                    torch.tensor(float(np.log(max(init["u_iso"], 1e-4)))),
-                    torch.tensor(1.0)))            # broad on log-scale
+                    _d(np.log(max(init["u_iso"], 1e-4))),
+                    _d(1.0)))                      # broad on log-scale
         scale   = pyro.sample("scale", dist.LogNormal(
-                    torch.tensor(float(np.log(max(init["scale"], 1e-4)))),
-                    torch.tensor(0.5)))
+                    _d(np.log(max(init["scale"], 1e-4))),
+                    _d(0.5)))
         bg_coeffs = torch.zeros(n_bg, dtype=torch.float64) if n_bg == 0 else \
-            torch.stack([pyro.sample(f"bg_{j}", dist.Normal(0.0, priors["bg"]))
+            torch.stack([pyro.sample(f"bg_{j}", dist.Normal(_d(0.0), _d(priors["bg"])))
                          for j in range(n_bg)])
         lp = torch.cat([a.reshape(1).expand(3), angles])
         G_calc = pdffit_gr(crystal_tensor, r, pairs,
@@ -152,6 +179,7 @@ def bayesian_refine_svi(
     lr: float = 5e-3,
     n_posterior_samples: int = 500,
     verbose: bool = False,
+    seed: Optional[int] = 0,
 ) -> BayesianRefineResult:
     """Variational (Gaussian) posterior via Pyro SVI.
 
@@ -162,6 +190,9 @@ def bayesian_refine_svi(
     Strictly generalises Laplace: if the true posterior is Gaussian, SVI
     converges to the same point. Where they disagree, SVI's answer is
     the correct one at the level of the model.
+
+    ``seed`` seeds the optimisation noise and the posterior draws (default 0;
+    ``None`` = do not seed).  See the module notes.
     """
     import pyro
     from pyro.infer import SVI, Trace_ELBO
@@ -176,56 +207,57 @@ def bayesian_refine_svi(
         crystal_tensor, r_t, G_t, pairs, sig_t, bg_order=bg_order,
         prior_widths=prior_widths, map_init=map_init,
     )
-    pyro.clear_param_store()
-    # Seed the variational guide at the MAP so it converges to the mode
-    init_vals = {"a": torch.tensor(float((map_init or {}).get("a", 3.524)),
-                                    dtype=torch.float64),
-                 "u_iso": torch.tensor(float((map_init or {}).get("u_iso", 0.006)),
+    with _seeded(seed):
+        pyro.clear_param_store()
+        # Seed the variational guide at the MAP so it converges to the mode
+        init_vals = {"a": torch.tensor(float((map_init or {}).get("a", 3.524)),
                                         dtype=torch.float64),
-                 "scale": torch.tensor(float((map_init or {}).get("scale", 1.0)),
-                                        dtype=torch.float64)}
-    for j in range(n_bg):
-        init_vals[f"bg_{j}"] = torch.tensor(
-            float((map_init or {}).get(f"bg_{j}", 0.0)), dtype=torch.float64)
-    guide = AutoNormal(model, init_loc_fn=init_to_value(values=init_vals),
-                       init_scale=0.001)
-    optim = Adam({"lr": lr})
-    svi = SVI(model, guide, optim, loss=Trace_ELBO())
-    losses = []
-    for step in range(n_steps):
-        losses.append(svi.step())
-        if verbose and step % 200 == 0:
-            print(f"  SVI step {step:5d}: ELBO = {losses[-1]:.2f}")
+                     "u_iso": torch.tensor(float((map_init or {}).get("u_iso", 0.006)),
+                                            dtype=torch.float64),
+                     "scale": torch.tensor(float((map_init or {}).get("scale", 1.0)),
+                                            dtype=torch.float64)}
+        for j in range(n_bg):
+            init_vals[f"bg_{j}"] = torch.tensor(
+                float((map_init or {}).get(f"bg_{j}", 0.0)), dtype=torch.float64)
+        guide = AutoNormal(model, init_loc_fn=init_to_value(values=init_vals),
+                           init_scale=0.001)
+        optim = Adam({"lr": lr})
+        svi = SVI(model, guide, optim, loss=Trace_ELBO())
+        losses = []
+        for step in range(n_steps):
+            losses.append(svi.step())
+            if verbose and step % 200 == 0:
+                print(f"  SVI step {step:5d}: ELBO = {losses[-1]:.2f}")
 
-    # Draw posterior samples from the guide
-    with torch.no_grad():
-        posterior_samples: Dict[str, list] = {n: [] for n in param_names}
-        G_samples = []
-        from .structure import pdffit_gr
-        lat0 = crystal_tensor.lattice_params.detach()
-        angles = lat0[3:]
-        r_scale = float(r_t.max())
-        for _ in range(n_posterior_samples):
-            guide_trace = pyro.poutine.trace(guide).get_trace()
-            a_s     = guide_trace.nodes["a"]["value"]
-            u_s     = guide_trace.nodes["u_iso"]["value"]
-            scale_s = guide_trace.nodes["scale"]["value"]
-            posterior_samples["a"].append(a_s)
-            posterior_samples["u_iso"].append(u_s)
-            posterior_samples["scale"].append(scale_s)
-            bg_coeffs = torch.zeros(n_bg, dtype=torch.float64)
-            for j in range(n_bg):
-                b = guide_trace.nodes[f"bg_{j}"]["value"]
-                bg_coeffs[j] = b
-                posterior_samples[f"bg_{j}"].append(b)
-            lp = torch.cat([a_s.reshape(1).expand(3), angles])
-            G_calc = pdffit_gr(crystal_tensor, r_t, pairs,
-                                scale=scale_s, u_iso=u_s, lattice_params=lp)
-            if n_bg:
-                powers = torch.stack([(r_t / r_scale) ** j
-                                     for j in range(n_bg)], dim=1)
-                G_calc = G_calc + powers @ bg_coeffs
-            G_samples.append(G_calc)
+        # Draw posterior samples from the guide
+        with torch.no_grad():
+            posterior_samples: Dict[str, list] = {n: [] for n in param_names}
+            G_samples = []
+            from .structure import pdffit_gr
+            lat0 = crystal_tensor.lattice_params.detach()
+            angles = lat0[3:]
+            r_scale = float(r_t.max())
+            for _ in range(n_posterior_samples):
+                guide_trace = pyro.poutine.trace(guide).get_trace()
+                a_s     = guide_trace.nodes["a"]["value"]
+                u_s     = guide_trace.nodes["u_iso"]["value"]
+                scale_s = guide_trace.nodes["scale"]["value"]
+                posterior_samples["a"].append(a_s)
+                posterior_samples["u_iso"].append(u_s)
+                posterior_samples["scale"].append(scale_s)
+                bg_coeffs = torch.zeros(n_bg, dtype=torch.float64)
+                for j in range(n_bg):
+                    b = guide_trace.nodes[f"bg_{j}"]["value"]
+                    bg_coeffs[j] = b
+                    posterior_samples[f"bg_{j}"].append(b)
+                lp = torch.cat([a_s.reshape(1).expand(3), angles])
+                G_calc = pdffit_gr(crystal_tensor, r_t, pairs,
+                                    scale=scale_s, u_iso=u_s, lattice_params=lp)
+                if n_bg:
+                    powers = torch.stack([(r_t / r_scale) ** j
+                                         for j in range(n_bg)], dim=1)
+                    G_calc = G_calc + powers @ bg_coeffs
+                G_samples.append(G_calc)
 
     posterior_samples = {n: torch.stack(v) for n, v in posterior_samples.items()
                           if v}
@@ -238,6 +270,7 @@ def bayesian_refine_svi(
         method="SVI",
         diagnostic={"final_elbo": float(losses[-1]),
                      "n_svi_steps": n_steps,
+                     "seed": seed,
                      "elbo_history_first_last": (losses[0], losses[-1])},
     )
 
@@ -259,12 +292,16 @@ def bayesian_refine_nuts(
     n_warmup: int = 200,
     n_samples: int = 500,
     verbose: bool = False,
+    seed: Optional[int] = 0,
 ) -> BayesianRefineResult:
     """HMC (NUTS) samples from the exact posterior.
 
     Slower than SVI but samples the true posterior without a
     Gaussian-guide assumption. Use this as ground truth for validating
     SVI / Laplace on new problem classes.
+
+    ``seed`` seeds the chain (default 0; ``None`` = do not seed).  One chain is
+    run: to check mixing, compare runs with different seeds and starting points.
     """
     import pyro
     from pyro.infer import MCMC, NUTS
@@ -284,17 +321,25 @@ def bayesian_refine_nuts(
     # for peaked posteriors on nonlinear structure models.
     init_params = None
     if map_init is not None:
+        # NUTS needs a starting value for EVERY site: a partial dict raised
+        # KeyError (any run with bg_order whose map_init lacked bg_j).  Values
+        # come from map_init, a fit's "bg_coef" list, or the model's defaults.
+        defaults = {"a": 3.524, "u_iso": 0.006, "scale": 1.0}
+        coefs = map_init.get("bg_coef")
         init_params = {}
-        for k in ("a", "u_iso", "scale"):
-            if k in map_init:
-                init_params[k] = torch.tensor(float(map_init[k]), dtype=torch.float64)
-        for j in range(n_bg):
-            k = f"bg_{j}"
-            if k in map_init:
-                init_params[k] = torch.tensor(float(map_init[k]), dtype=torch.float64)
-    mcmc = MCMC(kernel, num_samples=n_samples, warmup_steps=n_warmup,
-                 initial_params=init_params, disable_progbar=(not verbose))
-    mcmc.run()
+        for k in param_names:
+            v = map_init.get(k)
+            if v is None and k.startswith("bg_"):
+                j = int(k[3:])
+                v = coefs[j] if coefs is not None and j < len(coefs) else 0.0
+            elif v is None:
+                v = defaults[k]
+            init_params[k] = torch.tensor(float(v), dtype=torch.float64)
+    with _seeded(seed):
+        mcmc = MCMC(kernel, num_samples=n_samples, warmup_steps=n_warmup,
+                     initial_params=init_params, disable_progbar=(not verbose))
+        mcmc.run()
+
     posterior_samples = mcmc.get_samples()      # {name: tensor}
 
     # Rebuild G(r) at each sample
@@ -328,5 +373,6 @@ def bayesian_refine_nuts(
         G_std=G_samples.std(dim=0),
         method="NUTS",
         diagnostic={"n_warmup": n_warmup, "n_samples": n_samples,
+                     "seed": seed,
                      "diagnostics": mcmc.diagnostics()},
     )

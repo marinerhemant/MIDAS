@@ -5,14 +5,16 @@
 "Ce4+") to the corresponding neutral atom, which is wrong at low Q where the
 extra / missing electrons change f(Q) by 5–20 %.
 
-This module provides ionic form factors using the same 4-Gaussian +
-constant form:
+This module provides ionic form factors as Gaussians plus a constant:
 
-    f(Q) = c + Σ_{i=1..4} a_i exp(-b_i s²)     with   s = Q/4π   (Å⁻¹)
+    f(Q) = c + Σ_i a_i exp(-b_i s²)     with   s = Q/4π   (Å⁻¹)
+
+with four Gaussians (the IT92 / Cromer-Mann form) for every shipped ion except
+Ce4+, which uses the five-Gaussian Waasmaier-Kirfel form (see below).
 
 Coefficients are stored per ionic species in :data:`ION_COEFFICIENTS`.
 Each entry must satisfy the electron-count sum rule
-``a1 + a2 + a3 + a4 + c ≈ Z − charge`` (the physical constraint that
+``Σ a_i + c ≈ Z − charge`` (the physical constraint that
 f(Q=0) equals the number of electrons); every entry is regression-tested
 against this rule to ~1% tolerance in ``tests/test_ionic_form_factors.py``.
 
@@ -24,6 +26,15 @@ Coefficients cross-checked against multiple canonical tabulations of
 IT94 Vol C Table 4.2.6.8 / Cromer-Mann. The set shipped here covers
 the most common ions in structural chemistry (halides, alkali metals,
 alkaline earths, 3d transition metals, rare earths, common oxide anion).
+
+**Ce4+** is the row of D. Waasmaier & A. Kirfel, Acta Cryst. A51 (1995) 416,
+copied from the ``Waasmaier`` table of ``xraydb.sqlite`` in XrayDB 4.5.8
+(sha256 ``fd58bcc4...``).  It replaces a four-Gaussian row that was wrong at
+every Q (f(0) = 56.0 for 54 electrons; 9.9 electrons from the Waasmaier-Kirfel
+curve at Q = 10 Å⁻¹).  ``midas_hkls`` holds four-Gaussian rows only, so Ce4+
+is used by :func:`ionic_form_factor` and ``Composition`` here, while
+``midas_hkls`` structure factors still fall back to neutral Ce (and warn).
+The tabulation is valid for s <= 6 Å⁻¹ (Q <= 75 Å⁻¹).
 """
 from __future__ import annotations
 
@@ -36,20 +47,25 @@ import torch
 
 @dataclass(frozen=True)
 class CromerMannCoeff:
-    """4-Gaussian + constant Cromer-Mann coefficients."""
-    a: Tuple[float, float, float, float]
-    b: Tuple[float, float, float, float]
+    """Gaussians + constant: 4 terms (Cromer-Mann) or 5 (Waasmaier-Kirfel)."""
+    a: Tuple[float, ...]
+    b: Tuple[float, ...]
     c: float
     z_effective: int          # electron count = Z - charge
     source: str = "IT94"
+
+    def __post_init__(self) -> None:
+        if len(self.a) != len(self.b):
+            raise ValueError(
+                f"a has {len(self.a)} terms but b has {len(self.b)}")
 
     def f_at_zero(self) -> float:
         return sum(self.a) + self.c
 
 
 # Ionic form factor coefficients.  Keys are ionic species strings that
-# match the parsing in ``ELEMENT_Z`` / xraylib. Values are 4-Gaussian
-# Cromer-Mann coefficients that satisfy f(Q=0) ≈ Z_effective to ~1 %.
+# match the parsing in ``ELEMENT_Z`` / xraylib. Values are Gaussian-sum
+# coefficients that satisfy f(Q=0) ≈ Z_effective to ~1 %.
 #
 # ONLY entries that pass the f(0) sum-rule test (in tests/) are shipped
 # by default; provisional entries with larger residuals are commented out
@@ -105,10 +121,11 @@ ION_COEFFICIENTS: Dict[str, CromerMannCoeff] = {
         c=0.7807, z_effective=28),
 
     # --- Lanthanide cations -------------------------------------------
-    "Ce4+": CromerMannCoeff(
-        a=(20.3235, 19.8186, 12.1233, 0.144583),
-        b=(0.099634, 1.11005, 20.3316, 39.037),
-        c=3.5972, z_effective=54),
+    "Ce4+": CromerMannCoeff(                   # Waasmaier-Kirfel, 5 terms
+        a=(17.457533, 25.659941, 11.691037, 19.695251, -16.994749),
+        b=(0.311812, -0.003793, 16.568687, 2.886395, -0.008931),
+        c=-3.515096, z_effective=54,
+        source="Waasmaier-Kirfel 1995 (XrayDB 4.5.8)"),
 
     # NOTE deferred pending verified coefficients:
     #   Ni2+ (CM4 sum rule fails ~7.7%; recommend W-K 5-param)
@@ -188,11 +205,13 @@ def publish_to_midas_hkls() -> int:
     being copied. One table, right direction, no duplication.
 
     Called on import of this module. Returns the number registered.
+    Entries that are not four-Gaussian (Ce4+) cannot be stored there and are
+    skipped.
 
-    Note what this does *not* do: it registers the species this package has
-    verified against the f(0) electron-count sum rule, which is 11 ions and
-    does not include the 3d-oxide set (Ni2+, Mn4+, Co3+, Li1+, O2-) a layered
-    cathode needs. Those still fold to neutral, and now say so.
+    Note what this does *not* do: it registers the four-Gaussian species this
+    package has verified against the f(0) electron-count sum rule, which is 10
+    ions and does not include the 3d-oxide set (Ni2+, Mn4+, Co3+, Li1+, O2-)
+    a layered cathode needs. Those still fold to neutral, and now say so.
     """
     try:
         from midas_hkls.form_factors import register_ion as _hkls_register
@@ -201,6 +220,10 @@ def publish_to_midas_hkls() -> int:
     n = 0
     rejected: list[str] = []
     for species, coeff in ION_COEFFICIENTS.items():
+        if len(coeff.a) != 4:
+            # midas_hkls stores four Gaussians; it keeps its neutral-atom
+            # fallback for this species and warns when the species is used.
+            continue
         try:
             _hkls_register(species, coeff.a, coeff.b, coeff.c,
                            source=coeff.source)

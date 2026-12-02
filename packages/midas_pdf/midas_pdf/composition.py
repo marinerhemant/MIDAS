@@ -17,6 +17,7 @@ Form factors are tabulated with argument ``s² = (sinθ/λ)² = (Q/4π)²`` [Å�
 """
 from __future__ import annotations
 
+import re
 from typing import Iterable, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -140,9 +141,15 @@ class Composition:
         from .ionic_form_factors import (
             is_ionic_species, ION_COEFFICIENTS, ionic_form_factor,
         )
-        # First get the neutral-atom form factors for all elements as fallback
-        # (midas_hkls silently maps "Ni2+" → "Ni" so this is safe).
-        f_neutral = form_factor_batch(s2, self.elements)     # (Nq, Nel)
+        # First get the neutral-atom form factors for all elements as fallback.
+        # An ion that is overridden below is asked for as its neutral element,
+        # so midas_hkls does not warn about a substitution that never happens.
+        names = [
+            re.match(r"[A-Z][a-z]?", el).group(0)
+            if is_ionic_species(el) and el in ION_COEFFICIENTS else el
+            for el in self.elements
+        ]
+        f_neutral = form_factor_batch(s2, names)             # (Nq, Nel)
         # Now override columns where the species is a *registered* ion.
         f_out = f_neutral.clone()
         for i, el in enumerate(self.elements):

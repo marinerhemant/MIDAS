@@ -12,6 +12,7 @@ MC / gradient methods can differentiate through the forward model.
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -66,7 +67,9 @@ class Supercell:
         supercell.
 
         Uses the crystal's fractional atomic positions and lattice, then
-        replicates across ``size``.
+        replicates across ``size``.  Species come from the tensor's
+        ``atomic_symbols`` or ``elements`` (one per unit-cell atom); an object
+        with neither is labelled ``"X"`` with a warning.
         """
         nx, ny, nz = (int(s) for s in size)
         if min(nx, ny, nz) < 1:
@@ -90,11 +93,21 @@ class Supercell:
         # Grab fractional positions + species from the crystal's unit cell view
         _f, _occ, _B, _U = crystal_tensor.unit_cell_view()
         n_uc = int(_f.shape[0])
-        if hasattr(crystal_tensor, "atomic_symbols"):
-            elements_uc = list(crystal_tensor.atomic_symbols)
-        else:
-            # fall back to the source Crystal's atoms if the torch tensor lacks them
+        symbols = getattr(crystal_tensor, "atomic_symbols", None)
+        if symbols is None:
+            symbols = getattr(crystal_tensor, "elements", None)  # midas_hkls
+        if symbols is None:
+            warnings.warn(
+                "Supercell.from_crystal: the crystal carries no element "
+                "symbols; every atom is labelled 'X'. Set supercell.species "
+                "by hand.", RuntimeWarning, stacklevel=2)
             elements_uc = ["X"] * n_uc
+        else:
+            elements_uc = [str(e) for e in symbols]
+            if len(elements_uc) != n_uc:
+                raise ValueError(
+                    f"crystal has {len(elements_uc)} element symbols for "
+                    f"{n_uc} unit-cell atoms")
 
         fract_uc = _f.detach().cpu().numpy()                  # (n_uc, 3)
 
