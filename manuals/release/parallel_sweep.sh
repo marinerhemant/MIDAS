@@ -43,8 +43,11 @@ shift
 PACKAGES=("$@")
 [ "${#PACKAGES[@]}" -ge 1 ] || { echo "no packages given"; exit 1; }
 
-ROOT="/Users/hsharma/opt/MIDAS"
-PY="/Users/hsharma/miniconda3/envs/midas_env/bin/python"
+# The checkout this script lives in, and the interpreter of the ACTIVE environment
+# (override with MIDAS_PY). Neither is machine-specific.
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PY="${MIDAS_PY:-$(command -v python)}"
+[ -x "$PY" ] || { echo "no python on PATH: activate the midas env or set MIDAS_PY"; exit 1; }
 OUT_DIR="${PARALLEL_SWEEP_OUT:-$HOME/Desktop/analysis/midas_release_audit_2026-09/parallel_sweep_$(date +%Y%m%d_%H%M%S)}"
 mkdir -p "$OUT_DIR/logs"
 
