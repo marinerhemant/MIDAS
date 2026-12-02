@@ -65,12 +65,11 @@ def test_warning_changes_nothing_numerically_and_is_filterable():
     assert torch.equal(a.flat_bin, b.flat_bin) and torch.equal(a.valid, b.valid)
 
 
-def test_q_mode_is_not_checked():
+def test_q_mode_is_refused_not_binned_in_radius():
     s = _spec()
     s.RBinSize = 0.25
     s.Wavelength = torch.tensor(0.18, dtype=torch.float64)
     s.QMin, s.QMax, s.QBinSize = 0.5, 2.0, 0.05
     assert s.q_mode_active
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", SubpixelResonanceWarning)
+    with pytest.raises(NotImplementedError, match="uniform Q"):
         SubpixelBinGeometry.from_spec(s, K=4)

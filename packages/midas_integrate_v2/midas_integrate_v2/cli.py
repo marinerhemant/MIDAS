@@ -676,6 +676,32 @@ def bootstrap_main(argv=None) -> int:
     return 0
 
 
+def _load_h5_frame(path, dataset: str, *, NY: int, NZ: int) -> np.ndarray:
+    """One 2-D frame from an HDF5 file; a stack is averaged over its first axis."""
+    import h5py
+
+    try:
+        import hdf5plugin  # noqa: F401  (registers compression filters)
+    except ImportError:
+        pass
+    with h5py.File(path, "r") as fh:
+        if dataset not in fh:
+            raise KeyError(f"{path} has no dataset {dataset!r}")
+        d = fh[dataset]
+        if d.ndim == 2:
+            img = np.asarray(d, dtype=np.float64)
+        elif d.ndim == 3:
+            acc = np.zeros(d.shape[1:], dtype=np.float64)
+            for k in range(d.shape[0]):
+                acc += d[k]
+            img = acc / d.shape[0]
+        else:
+            raise ValueError(f"{path}:{dataset} must be 2-D or 3-D, got {d.shape}")
+    if img.shape != (NZ, NY):
+        raise ValueError(f"{path}: frame is {img.shape}, the parameters say {(NZ, NY)}")
+    return img
+
+
 def pdf_main(argv=None) -> int:
     """``midas-integrate-v2-pdf`` — pixel → I(Q) → S(Q) → G(r), all with σ.
 
@@ -698,7 +724,7 @@ def pdf_main(argv=None) -> int:
     )
     p.add_argument("params", type=Path,
                    help="v1-style paramstest text file (calibration)")
-    p.add_argument("image", type=Path, help="Sample image (TIFF or raw)")
+    p.add_argument("image", type=Path, help="Sample image (TIFF, HDF5 or raw)")
     p.add_argument("--raw-dtype", type=str, default=None,
                    help="dtype for non-TIFF images (e.g. 'uint16')")
     p.add_argument("--empty", type=Path, default=None,
@@ -712,9 +738,15 @@ def pdf_main(argv=None) -> int:
     p.add_argument("--r-max", type=float, default=10.0)
     p.add_argument("--r-step", type=float, default=0.01)
     p.add_argument("--absorption-mu-R", type=float, default=None,
-                   help="Cylindrical capillary μR (None = skip)")
+                   help="NOT IMPLEMENTED here (passing it is an error); "
+                        "use midas-pdf")
     p.add_argument("--compton", type=str, default=None,
-                   help="Composition for Compton subtraction, e.g. 'Cu:1,O:2'")
+                   help="NOT IMPLEMENTED here (passing it is an error); "
+                        "use midas-pdf")
+    p.add_argument("--dark", type=Path, default=None,
+                   help="Dark frame subtracted from the sample and empty frames")
+    p.add_argument("--h5-data", type=str, default="exchange/data",
+                   help="Dataset path for HDF5 images (frames are averaged)")
     p.add_argument("--out-prefix", type=str, required=True,
                    help="Output file prefix (.iq, .sq, .gr written)")
     p.add_argument("--out-formats", type=str, default="dat,gr",
@@ -725,21 +757,41 @@ def pdf_main(argv=None) -> int:
     p.add_argument("-V", "--version", action="version",
                    version=f"midas-integrate-v2 {__version__}")
     args = p.parse_args(argv)
+    # These two were accepted and silently ignored up to 0.9.1.
+    unused = [flag for flag, value in (("--compton", args.compton),
+                                       ("--absorption-mu-R", args.absorption_mu_R))
+              if value is not None]
+    if unused:
+        p.error(f"{', '.join(unused)}: not implemented by this command, and no "
+                "correction would be applied. Use midas-pdf, which does the "
+                "composition-aware reduction.")
 
     spec = spec_from_v1_paramstest(args.params, requires_grad=False)
     spec.validate()
     mask = _load_mask(args, spec)
-    image = _load_image(args.image, NY=spec.NrPixelsY, NZ=spec.NrPixelsZ,
-                          raw_dtype=args.raw_dtype)
-    img_t = torch.as_tensor(image, dtype=torch.float64)
+
+    def read(path):
+        if path.suffix.lower() in (".h5", ".hdf5"):
+            return _load_h5_frame(path, args.h5_data, NY=spec.NrPixelsY,
+                                  NZ=spec.NrPixelsZ)
+        return _load_image(path, NY=spec.NrPixelsY, NZ=spec.NrPixelsZ,
+                           raw_dtype=args.raw_dtype)
+
+    dark = (None if args.dark is None
+            else torch.as_tensor(read(args.dark), dtype=torch.float64))
+    img_t = torch.as_tensor(read(args.image), dtype=torch.float64)
+    if dark is not None:
+        img_t = img_t - dark
+    print("WARNING: S(Q) is formed with <f^2> = 1 and no Compton or absorption "
+          "correction. The G(r) written here is not a physical PDF; use "
+          "midas-pdf for one.")
 
     # Optional empty-cell subtraction
     from . import EmptySubtraction
     if args.empty is not None:
-        empty_img = _load_image(args.empty, NY=spec.NrPixelsY,
-                                  NZ=spec.NrPixelsZ,
-                                  raw_dtype=args.raw_dtype)
-        empty_t = torch.as_tensor(empty_img, dtype=torch.float64)
+        empty_t = torch.as_tensor(read(args.empty), dtype=torch.float64)
+        if dark is not None:
+            empty_t = empty_t - dark
         if args.empty_scale == "auto":
             es = EmptySubtraction(empty_t, scale=1.0,
                                     refinable_scale=True,
@@ -757,26 +809,12 @@ def pdf_main(argv=None) -> int:
     )
     r_grid = torch.arange(args.r_min, args.r_max + args.r_step / 2.0,
                             args.r_step, dtype=torch.float64)
-    composition = None
-    if args.compton:
-        try:
-            composition = {
-                kv.split(":")[0].strip(): float(kv.split(":")[1])
-                for kv in args.compton.split(",")
-            }
-        except Exception:
-            p.error(f"--compton format: 'El:frac,El:frac', got {args.compton!r}")
-    # Optional Compton + absorption are applied inside future expansion;
-    # for the v0.1 CLI we delegate to integrate_to_Gr_with_variance.
     r, G, sigma_G = integrate_to_Gr_with_variance(
         img_t, spec, r_grid,
         binning="polygon",
         Q_min=args.q_min, Q_max=args.q_max, Q_step=args.q_step,
-        window=args.window,
+        window=args.window, mask=mask,
     )
-    # Build I(Q), S(Q) for outputs
-    Q_grid = torch.arange(args.q_min, args.q_max + args.q_step / 2.0,
-                            args.q_step, dtype=torch.float64)
 
     out_formats = {f.strip().lower() for f in args.out_formats.split(",")}
     prefix = Path(args.out_prefix)
@@ -804,6 +842,7 @@ def pdf_main(argv=None) -> int:
              / n_valid).numpy()
         sig2_safe = torch.where(valid, sig2d * sig2d, torch.zeros_like(sig2d))
         sigma_I = (torch.sqrt(sig2_safe.sum(dim=0)) / n_valid).numpy()
+        covered = valid.any(dim=0).numpy()
         R_axis = (
             spec.RMin
             + (np.arange(I.shape[0]) + 0.5) * spec.RBinSize
@@ -814,7 +853,7 @@ def pdf_main(argv=None) -> int:
         ).numpy()
         write_dat(
             f"{prefix}.dat",
-            q_axis_invA=Q_axis, intensity=I, sigma=sigma_I,
+            q_axis_invA=Q_axis[covered], intensity=I[covered], sigma=sigma_I[covered],
         )
         print(f"wrote {prefix}.dat (Q, I, σ_I)")
     if "fxye" in out_formats:
@@ -831,11 +870,12 @@ def pdf_main(argv=None) -> int:
              / n_valid).numpy()
         sig2_safe = torch.where(valid, sig2d * sig2d, torch.zeros_like(sig2d))
         sigma_I = (torch.sqrt(sig2_safe.sum(dim=0)) / n_valid).numpy()
+        covered = valid.any(dim=0).numpy()
         R_axis = spec.RMin + (np.arange(I.shape[0]) + 0.5) * spec.RBinSize
         two_theta_deg = np.degrees(np.arctan(R_axis * spec.mean_pixel_um() / float(spec.Lsd)))
         write_fxye(
             f"{prefix}.fxye",
-            r_axis=two_theta_deg, intensity=I, sigma=sigma_I,
+            r_axis=two_theta_deg[covered], intensity=I[covered], sigma=sigma_I[covered],
             x_unit="degrees_2theta",
             title=f"midas-integrate-v2-pdf {args.out_prefix}",
         )

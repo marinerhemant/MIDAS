@@ -45,6 +45,7 @@ from ..forward import pixel_to_REta_from_spec
 from ..spec import IntegrationSpec
 from .mask import normalise_mask
 from .trans_opt import apply_trans_opt_forward, needs_trans_opt
+from .q_mode import refuse_q_mode
 from .pixel_correction import apply_pixel_divisor, pixel_divisor_from_spec
 
 
@@ -196,6 +197,7 @@ class SubpixelBinGeometry:
                 f"pixel_shape must be 'rect' or 'hexagon', got {pixel_shape!r}"
             )
         spec.validate()
+        refuse_q_mode(spec, "SubpixelBinGeometry")
         if not spec.q_mode_active:
             _hit = resonant_bin_width(int(K), float(spec.RBinSize))
             if _hit is not None:

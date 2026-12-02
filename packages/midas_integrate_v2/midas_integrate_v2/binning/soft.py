@@ -34,6 +34,7 @@ from ..diff.soft_bin import soft_bin_indices_weights, eta_is_full_circle
 from ..forward import eval_pixel_REta
 from ..spec import IntegrationSpec
 from .trans_opt import apply_trans_opt_forward, needs_trans_opt
+from .q_mode import refuse_q_mode
 from .pixel_correction import apply_pixel_divisor, pixel_divisor_from_spec
 
 
@@ -81,6 +82,7 @@ class SoftBinGeometry:
         refinable spec parameter.
         """
         spec.validate()
+        refuse_q_mode(spec, "SoftBinGeometry")
         R, Eta = eval_pixel_REta(spec)
         R_flat = R.reshape(-1)
         Eta_flat = Eta.reshape(-1)

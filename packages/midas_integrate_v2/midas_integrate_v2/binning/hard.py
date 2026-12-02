@@ -28,6 +28,8 @@ range; hard-bin ditto).
 """
 from __future__ import annotations
 
+import dataclasses
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -39,6 +41,7 @@ from ..spec import IntegrationSpec
 from .mask import normalise_mask
 from .trans_opt import apply_trans_opt_forward, needs_trans_opt
 from .pixel_correction import apply_pixel_divisor, pixel_divisor_from_spec
+from .q_mode import refuse_q_mode
 
 
 @dataclass
@@ -83,13 +86,51 @@ class HardBinGeometry:
             pixels, module gaps). v1 convention: 1.0 = masked.
         """
         spec.validate()
+        refuse_q_mode(spec, "HardBinGeometry")
         with torch.no_grad():
             R, Eta = eval_pixel_REta(spec)
         R_flat = R.reshape(-1)
-        Eta_flat = Eta.reshape(-1)
         rb = ((R_flat - spec.RMin) / spec.RBinSize).floor().long()
+        return cls._assemble(spec, rb, spec.n_r_bins, Eta.reshape(-1), mask)
+
+    @classmethod
+    def from_spec_q(cls, spec: IntegrationSpec, q_min: float, q_step: float,
+                    n_q: int, *,
+                    mask: Optional[np.ndarray] = None) -> "HardBinGeometry":
+        """Hard-bin geometry on a **uniform Q grid**.
+
+        Bin ``k`` holds the pixels whose centre has
+        ``q_min + k*q_step <= Q < q_min + (k+1)*q_step`` (Å⁻¹), with
+        ``Q = (4π/λ) sin(θ)`` from the same corrected radius the radial
+        geometry uses.  The result integrates exactly like the radial one:
+        output ``(n_eta, n_q)``, bin centres ``q_min + (k + 0.5) q_step``.
+        The spec's radial binning (``RMin``/``RMax``/``RBinSize`` and its Q
+        fields) is ignored; its η binning applies.
+
+        Every pixel lands in one bin, so counting noise is independent from
+        bin to bin, which resampling a radial profile onto Q does not give.
+        """
+        if not (q_step > 0 and n_q > 0):
+            raise ValueError("from_spec_q needs q_step > 0 and n_q > 0")
+        # validate() insists on radial bins; borrow a placeholder if unset.
+        probe = spec if spec.RBinSize > 0 and spec.RMax > spec.RMin else \
+            dataclasses.replace(spec, RMin=0.0, RMax=1.0, RBinSize=1.0,
+                                QBinSize=0.0)
+        probe.validate()
+        with torch.no_grad():
+            R, Eta = eval_pixel_REta(probe)
+            R_um = R.reshape(-1) * probe.mean_pixel_um()
+            two_theta = torch.atan(R_um / torch.as_tensor(probe.Lsd, dtype=R_um.dtype))
+            lam = torch.as_tensor(probe.Wavelength, dtype=R_um.dtype)
+            Q = (4.0 * math.pi / lam) * torch.sin(0.5 * two_theta)
+        qb = ((Q - q_min) / q_step).floor().long()
+        return cls._assemble(probe, qb, int(n_q), Eta.reshape(-1), mask)
+
+    @classmethod
+    def _assemble(cls, spec, rb, n_r: int, Eta_flat,
+                  mask) -> "HardBinGeometry":
         eb = ((Eta_flat - spec.EtaMin) / spec.EtaBinSize).floor().long()
-        n_r, n_eta = spec.n_r_bins, spec.n_eta_bins
+        n_eta = spec.n_eta_bins
         valid = (rb >= 0) & (rb < n_r) & (eb >= 0) & (eb < n_eta)
         # Apply mask: treat masked pixels as "not valid" so they never
         # contribute. Per-bin counts therefore exclude masked pixels and

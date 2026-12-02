@@ -20,6 +20,7 @@ PDFgetX3 round-trip test/notebook (Items 9 + 31).
 """
 from __future__ import annotations
 
+import warnings
 from typing import Optional, Tuple
 
 import numpy as np
@@ -135,6 +136,23 @@ def _lorch_window(q: torch.Tensor, Q_max: float) -> torch.Tensor:
                         torch.sin(arg) / arg)
 
 
+def _q_widths(q: torch.Tensor) -> torch.Tensor:
+    """Integration width of every Q point.
+
+    A uniform grid keeps the single step ``q[1] - q[0]`` (the rectangle sum this
+    function has always used).  A non-uniform one -- an R-binned profile mapped
+    to Q, or a grid with points dropped -- gets each point's own width, half the
+    distance between its neighbours.
+    """
+    step = q[1:] - q[:-1]
+    if bool((step <= 0).any()):
+        raise ValueError("q must be strictly increasing")
+    d0 = step[0]
+    if bool(((step - d0).abs() <= 1e-6 * d0.abs()).all()):
+        return torch.full_like(q, 1.0) * d0
+    return torch.cat([step[:1], 0.5 * (step[:-1] + step[1:]), step[-1:]])
+
+
 def fourier_sine_transform(
     q: torch.Tensor | np.ndarray,
     S_q: torch.Tensor | np.ndarray,
@@ -148,26 +166,29 @@ def fourier_sine_transform(
 
         G(r) = (2/π) ∫ Q [S(Q) - 1] sin(Qr) W(Q) dQ
 
-    Discretised as a Riemann sum with step ΔQ. If ``sigma_S`` is
-    provided, propagates Q-bin-independent variance:
+    ``S_q`` is ``(n_q,)``, or ``(..., n_q)`` for many patterns on one Q grid
+    (the output is then ``(..., n_r)``).  Discretised as a sum over the Q
+    points, each with its own width, so the grid need not be uniform (releases
+    up to 0.9.1 took ``q[1] - q[0]`` for every point, silently wrong on a
+    non-uniform grid).  If ``sigma_S`` is provided, propagates Q-bin-independent
+    variance:
 
-        σ²(G(r)) = (2/π · ΔQ)² Σ_q [Q sin(Qr) W(Q)]² σ²(S(Q))
+        σ²(G(r)) = (2/π)² Σ_q [ΔQ_q Q sin(Qr) W(Q)]² σ²(S(Q))
 
     (Q-bin independence is exact for Poisson-noise-only data integrated
-    bin-by-bin; the soft-bin / polygon-bin schemes do introduce mild
-    inter-bin covariance but it's tiny in practice and ignored here.)
+    bin-by-bin; the soft-bin / polygon-bin schemes, and resampling onto a new Q
+    grid, introduce inter-bin covariance that is ignored here.)
     """
     q_t = torch.as_tensor(q, dtype=torch.float64)
     S_t = torch.as_tensor(S_q, dtype=torch.float64)
     r_t = torch.as_tensor(r_grid, dtype=torch.float64)
-    if q_t.shape != S_t.shape:
-        raise ValueError("q and S_q shapes must match")
     if q_t.ndim != 1 or r_t.ndim != 1:
-        raise ValueError("q, S_q, r_grid must be 1-D")
-    n = int(q_t.shape[0])
-    if n < 2:
+        raise ValueError("q and r_grid must be 1-D")
+    if S_t.ndim < 1 or S_t.shape[-1] != q_t.shape[0]:
+        raise ValueError("q and S_q shapes must match (S_q is (..., n_q))")
+    if int(q_t.shape[0]) < 2:
         raise ValueError("FT needs >= 2 Q points")
-    dQ = float(q_t[1] - q_t[0])
+    widths = _q_widths(q_t)
 
     Q_used = float(q_t[-1]) if Q_max is None else float(Q_max)
     if window == "lorch":
@@ -183,19 +204,16 @@ def fourier_sine_transform(
     # Outer product Qr (n_q, n_r)
     Qr = q_t.unsqueeze(1) * r_t.unsqueeze(0)
     sinQr = torch.sin(Qr)
-    # Q sin(Qr) W
-    kernel = (q_t * W).unsqueeze(1) * sinQr           # (n_q, n_r)
-    integrand = (S_t - 1.0).unsqueeze(1) * kernel
-    G = (2.0 / torch.pi) * dQ * integrand.sum(dim=0)
+    # Q sin(Qr) W dQ
+    kernel = (q_t * W * widths).unsqueeze(1) * sinQr           # (n_q, n_r)
+    G = (2.0 / torch.pi) * ((S_t - 1.0) @ kernel)
 
     if sigma_S is None:
         return G, None
     sig_t = torch.as_tensor(sigma_S, dtype=torch.float64)
-    if sig_t.shape != q_t.shape:
-        raise ValueError("sigma_S shape must match q shape")
-    var_kernel = kernel * kernel                        # (n_q, n_r)
-    var_S = (sig_t * sig_t).unsqueeze(1)                # (n_q, 1)
-    var_G = ((2.0 / torch.pi) ** 2) * (dQ ** 2) * (var_S * var_kernel).sum(dim=0)
+    if sig_t.shape != S_t.shape:
+        raise ValueError("sigma_S shape must match S_q shape")
+    var_G = ((2.0 / torch.pi) ** 2) * ((sig_t * sig_t) @ (kernel * kernel))
     sigma_G = torch.sqrt(var_G.clamp(min=0.0))
     return G, sigma_G
 
@@ -214,6 +232,7 @@ def integrate_to_Gr_with_variance(
     background: Optional[torch.Tensor] = None,
     compton: Optional[torch.Tensor] = None,
     window: str = "lorch",
+    mask: Optional[np.ndarray] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """End-to-end pixel → G(r) with σ propagation.
 
@@ -226,6 +245,13 @@ def integrate_to_Gr_with_variance(
          ``<f²> = 1``).
       4. FT to G(r) on ``r_grid`` with ``fourier_sine_transform``.
 
+    ``mask`` marks pixels to exclude (non-zero = masked), as in the binning
+    geometries.  Radial bins with no covered pixel are dropped, and ``Q_max``
+    is limited to the measured range.
+
+    Without ``atomic_form_factor_squared`` the normalisation uses <f²> = 1 and
+    the result is NOT a physical PDF; use ``midas_pdf`` for one.
+
     Designed for the PDF CLI (Item 11) and the PDFgetX3 round-trip
     test (Item 9). For production work supply real form factors via
     ``atomic_form_factor_squared``.
@@ -236,10 +262,10 @@ def integrate_to_Gr_with_variance(
     )
 
     if binning == "polygon":
-        geom = PolygonBinGeometry.from_spec(spec)
+        geom = PolygonBinGeometry.from_spec(spec, mask=mask)
         mean2d, sigma2d = integrate_polygon_with_variance(image, geom)
     elif binning == "hard":
-        geom = HardBinGeometry.from_spec(spec)
+        geom = HardBinGeometry.from_spec(spec, mask=mask)
         mean2d, sigma2d = integrate_hard_with_variance(image, geom)
     else:
         raise ValueError(f"binning must be 'polygon' or 'hard', got {binning!r}")
@@ -261,11 +287,30 @@ def integrate_to_Gr_with_variance(
     Q_axis = R_px_to_Q(R_axis, Lsd_um=spec.Lsd, px_um=spec.mean_pixel_um(),   # R_px is in mean-pixel units
                        lambda_A=spec.Wavelength)
 
+    # Radial bins no pixel fell in carry no intensity: drop them rather than
+    # let them enter the transform as zeros.
+    covered = valid.any(dim=0)
+    if int(covered.sum()) < 2:
+        raise ValueError("fewer than 2 radial bins have any covered pixel")
+    I, sigma_I, Q_axis = I[covered], sigma_I[covered], Q_axis[covered]
+
     # Resample (linear) onto a uniform Q-grid for FT-friendliness
+    q_measured = float(Q_axis.max())
     if Q_max is None:
-        Q_max_val = float(Q_axis[-1])
+        Q_max_val = q_measured
     else:
-        Q_max_val = Q_max
+        Q_max_val = float(Q_max)
+        if Q_max_val > q_measured + Q_step:
+            warnings.warn(
+                f"Q_max {Q_max_val:g} exceeds the measured {q_measured:.3f} A^-1; "
+                "limited to the measured range (the profile would otherwise be "
+                "extrapolated as a constant)", UserWarning, stacklevel=2)
+            Q_max_val = q_measured
+    if Q_min < float(Q_axis.min()) - Q_step:
+        warnings.warn(
+            f"Q_min {Q_min:g} is below the measured {float(Q_axis.min()):.3f} A^-1; "
+            "raised to it", UserWarning, stacklevel=2)
+        Q_min = float(Q_axis.min())
     n_q = int(np.ceil((Q_max_val - Q_min) / Q_step)) + 1
     q_uniform = torch.linspace(Q_min, Q_max_val, n_q, dtype=torch.float64)
     Q_axis_np = Q_axis.detach().cpu().numpy()

@@ -204,6 +204,13 @@ def write_map_bin_from_geometry(
             "write_map_bin_from_geometry: this spec has non-square (or hex) pixels. v2's R is in MEAN-pixel units "
             f"({spec.mean_pixel_um():g} um) but v1 and the C integrators read Map.bin radii as pxY ({spec.effective_pxYZ()[0]:g} um) "
             "units, so downstream R -> 2theta / Q conversions with pxY will be off by pxY / mean.", UserWarning, stacklevel=2)
+    # The entries written below are radius bins; a q-mode header over them
+    # would tell every v1 reader the axis is uniform in Q.
+    if getattr(spec, "q_mode_active", False):
+        raise NotImplementedError(
+            "write_map_bin_from_geometry writes radius-binned maps, but this "
+            "spec asks for uniform Q bins (QMin/QMax/QBinSize). Build the "
+            "Q-binned map with the v1 mapper, or clear QBinSize.")
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 

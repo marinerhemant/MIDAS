@@ -65,6 +65,7 @@ from midas_calibrate_v2.forward.panels import panel_idx_for_points
 from ..spec import IntegrationSpec
 from .mask import normalise_mask
 from .trans_opt import apply_trans_opt_forward, needs_trans_opt
+from .q_mode import refuse_q_mode
 from .pixel_correction import apply_pixel_divisor, pixel_divisor_from_spec
 
 
@@ -389,6 +390,7 @@ class PolygonBinGeometry:
                 f"{area_weight!r}"
             )
         spec.validate()
+        refuse_q_mode(spec, "PolygonBinGeometry")
         if getattr(spec, "lattice", "cartesian") != "cartesian":
             raise NotImplementedError(
                 f"PolygonBinGeometry supports lattice='cartesian' only; "

@@ -164,16 +164,25 @@ def test_emitted_header_param_hash_matches_v1(tmp_path):
     assert pm.map_header.param_hash == h_v1
 
 
-def test_emitted_header_carries_qmode_and_wavelength(tmp_path):
+def test_emitted_header_carries_wavelength(tmp_path):
     s = _spec()
-    s.QMin = 0.5; s.QMax = 7.0; s.QBinSize = 0.01
     s.Wavelength = torch.tensor(0.172979, dtype=torch.float64)
     geom = HardBinGeometry.from_spec(s)
     map_p, nmap_p = write_map_bin_from_geometry(geom, s, tmp_path)
     pm = load_map(map_p, nmap_p)
     assert pm.map_header is not None
-    assert pm.map_header.q_mode == 1
+    assert pm.map_header.q_mode == 0
     assert abs(pm.map_header.wavelength - 0.172979) < 1e-12
+
+
+def test_a_q_mode_map_is_refused_not_written_with_radius_bins(tmp_path):
+    """Up to 0.9.1 the header said q_mode = 1 over radius-binned entries."""
+    s = _spec()
+    geom = HardBinGeometry.from_spec(s)
+    s.QMin = 0.5; s.QMax = 7.0; s.QBinSize = 0.01
+    s.Wavelength = torch.tensor(0.172979, dtype=torch.float64)
+    with pytest.raises(NotImplementedError, match="uniform"):
+        write_map_bin_from_geometry(geom, s, tmp_path)
 
 
 # ── (4) sanity: write to nested dir, no header option ──
