@@ -57,7 +57,12 @@ def observable_reflections(U: np.ndarray, B: np.ndarray, hkl_all: np.ndarray, ge
     lo = math.radians(geom.omega_first_deg - 0.5 * geom.omega_step_deg)
     hi = math.radians(geom.omega_first_deg + (geom.n_frames - 0.5) * geom.omega_step_deg)
     lo, hi = min(lo, hi), max(lo, hi)
-    out = dict(hkl=[], branch=[], wrap=[], frame=[], row=[], col=[], tth=[])
+    # Pass 1: the Ewald-crossing/omega-window filter over every (hkl, branch, wrap) combination
+    # -- plain scalar/numpy math, unchanged, not the bottleneck. Collects every SURVIVOR instead
+    # of dispatching qlab_to_pixel here one at a time (up to 6x len(hkl_all) individual torch
+    # calls before this change -- see predict_torch, which already batches its own candidates
+    # into one call, for the pattern this follows).
+    sv_hkl, sv_q, sv_w, sv_br, sv_wrap, sv_tth = [], [], [], [], [], []
     for h in np.asarray(hkl_all):
         q = U @ B @ np.asarray(h, float)
         qm = float(np.linalg.norm(q))
@@ -76,17 +81,36 @@ def observable_reflections(U: np.ndarray, B: np.ndarray, hkl_all: np.ndarray, ge
                 wr = omega_sign * w
                 if not (lo <= wr <= hi):
                     continue
-                qlab = qsample_to_qlab(torch.as_tensor(q, dtype=DT), w, wedge)
-                try:
-                    r, c = qlab_to_pixel(qlab.reshape(1, 3), geom, device="cpu", dtype=DT, tol_px=TOL_PX)
-                except RuntimeError:
-                    continue
-                r, c = float(r[0]), float(c[0])
-                if not (np.isfinite(r) and np.isfinite(c) and 0 <= r < geom.n_pix_z and 0 <= c < geom.n_pix_y):
-                    continue
-                f = (math.degrees(wr) - geom.omega_first_deg) / geom.omega_step_deg
-                out["hkl"].append(np.asarray(h, int)); out["branch"].append(br); out["wrap"].append(n)
-                out["frame"].append(f); out["row"].append(r); out["col"].append(c); out["tth"].append(tth)
+                sv_hkl.append(np.asarray(h, int)); sv_q.append(q); sv_w.append(w)
+                sv_br.append(br); sv_wrap.append(n); sv_tth.append(tth)
+    if not sv_hkl:
+        z = np.zeros(0)
+        return Observable(np.zeros((0, 3), int), z.astype(int), z.astype(int), z, z, z, z)
+
+    # Pass 2: one batched qsample_to_qlab + qlab_to_pixel over every survivor, instead of one
+    # qlab_to_pixel dispatch per survivor. qlab_to_pixel's default convergence test is the
+    # worst residual over the WHOLE batch, so a single ray that cannot converge (common when
+    # hkl_all reaches far past the detector edge: the distortion polynomial is evaluated well
+    # outside its calibrated range and Newton diverges) would raise for the whole batch.
+    # on_nonconvergence="nan" decides convergence per ray instead -- each ray stops at the step
+    # a single-ray call would stop at, and a ray that never converges comes back NaN, exactly
+    # the outcome of the original per-ray try/except (which skipped that ray). One call, no
+    # matter how many rays diverge.
+    q_t = torch.as_tensor(np.stack(sv_q), dtype=DT)
+    w_t = torch.as_tensor(np.asarray(sv_w), dtype=DT)
+    qlab = qsample_to_qlab(q_t, w_t, wedge)
+    r_t, c_t = qlab_to_pixel(qlab, geom, device="cpu", dtype=DT, tol_px=TOL_PX,
+                             on_nonconvergence="nan")
+    rows, cols = r_t.detach().cpu().numpy(), c_t.detach().cpu().numpy()
+
+    out = dict(hkl=[], branch=[], wrap=[], frame=[], row=[], col=[], tth=[])
+    for i in range(len(sv_hkl)):
+        r, c = float(rows[i]), float(cols[i])
+        if not (np.isfinite(r) and np.isfinite(c) and 0 <= r < geom.n_pix_z and 0 <= c < geom.n_pix_y):
+            continue
+        f = (math.degrees(omega_sign * sv_w[i]) - geom.omega_first_deg) / geom.omega_step_deg
+        out["hkl"].append(sv_hkl[i]); out["branch"].append(sv_br[i]); out["wrap"].append(sv_wrap[i])
+        out["frame"].append(f); out["row"].append(r); out["col"].append(c); out["tth"].append(sv_tth[i])
     if not out["hkl"]:
         z = np.zeros(0)
         return Observable(np.zeros((0, 3), int), z.astype(int), z.astype(int), z, z, z, z)

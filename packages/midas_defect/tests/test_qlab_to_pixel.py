@@ -106,3 +106,104 @@ def test_non_convergence_raises_rather_than_returning_garbage():
     q = pixel_to_qlab(ROWS, COLS, geom, device="cpu")
     with pytest.raises(RuntimeError, match="did not converge"):
         qlab_to_pixel(q, geom, max_iter=1, tol_px=1e-12, device="cpu")
+
+
+# ---------------------------------------------------------------------------
+# on_nonconvergence="nan": per-ray convergence instead of one batch-wide test
+# ---------------------------------------------------------------------------
+
+def _geom_p(i, val):
+    pc = [0.0] * 15
+    pc[i] = val
+    return Geometry(lsd_um=LSD, bcy_px=BC, bcz_px=BR, px_um=PX, wavelength_A=LAM,
+                    n_pix_y=NC, n_pix_z=NR, omega_first_deg=0.0, omega_step_deg=1.0,
+                    n_frames=1, tx_deg=0.1489, ty_deg=0.3729, tz_deg=0.0,
+                    p_coeffs=tuple(pc), rho_d_um=200_000.0)
+
+
+def _rays_to_60_deg(n=500, seed=1):
+    """Rays out to 2theta = 60 deg, most of them far past the detector edge."""
+    rng = np.random.default_rng(seed)
+    tth = np.radians(rng.uniform(1.0, 60.0, n))
+    eta = rng.uniform(0.0, 2 * np.pi, n)
+    kf = np.stack([np.cos(tth), np.sin(tth) * np.cos(eta), np.sin(tth) * np.sin(eta)], 1)
+    return torch.tensor(2 * np.pi / LAM * (kf - np.array([1.0, 0.0, 0.0])))
+
+
+def _one_ray_at_a_time(q, geom, **kw):
+    out = np.full((len(q), 2), np.nan)
+    for i in range(len(q)):
+        try:
+            r, c = qlab_to_pixel(q[i:i + 1], geom, device="cpu", dtype=torch.float64, **kw)
+            out[i] = float(r[0]), float(c[0])
+        except RuntimeError:
+            pass
+    return out
+
+
+@pytest.mark.parametrize("name,geom", GEOMS + [("high-order distortion", _geom_p(4, 1e-3))])
+def test_nan_mode_equals_one_ray_at_a_time(name, geom):
+    """Each ray stops at the step a single-ray call stops at, so the batch result is the
+    single-ray result: the same rays come back NaN (divergent or backward), and the rest agree
+    to floating-point rounding. Not asserted bit for bit: torch may evaluate the trig in the
+    forward map with vectorised kernels for a batch and scalar code for one element, which on
+    some platforms (x86 Linux CI) differs in the last bits; 1e-6 px is 1000x below tol_px."""
+    q = _rays_to_60_deg()
+    r, c = qlab_to_pixel(q, geom, device="cpu", dtype=torch.float64, on_nonconvergence="nan")
+    ref = _one_ray_at_a_time(q, geom)
+    r, c = r.numpy(), c.numpy()
+    assert np.array_equal(np.isnan(r), np.isnan(ref[:, 0])), name
+    assert np.array_equal(np.isnan(c), np.isnan(ref[:, 1])), name
+    ok = ~np.isnan(r)
+    assert np.allclose(r[ok], ref[ok, 0], rtol=0, atol=1e-6), name
+    assert np.allclose(c[ok], ref[ok, 1], rtol=0, atol=1e-6), name
+
+
+def test_nan_mode_isolates_divergent_rays_that_make_the_batch_raise():
+    geom = _geom_p(4, 1e-3)
+    q = _rays_to_60_deg()
+    with pytest.raises(RuntimeError, match="did not converge"):
+        qlab_to_pixel(q, geom, device="cpu", dtype=torch.float64)
+    r, c = qlab_to_pixel(q, geom, device="cpu", dtype=torch.float64, on_nonconvergence="nan")
+    bad = np.isnan(r.numpy())
+    assert 0 < bad.sum() < len(q)
+    assert np.array_equal(bad, np.isnan(c.numpy()))
+    # the converged ones really are solutions: forward-map them back. The default tol_px
+    # (1e-3 px) is ~7e-6 1/A in q at this geometry, so 5e-5 is a real check, not a loose one.
+    good = ~bad
+    q_back = pixel_to_qlab(r[good], c[good], geom, device="cpu", dtype=torch.float64)
+    assert torch.allclose(q_back, q[good], atol=5e-5)
+
+
+def test_nan_mode_keeps_backward_rays_nan_and_shape():
+    geom = _geom()
+    good = pixel_to_qlab(np.array([800.0, 900.0]), np.array([700.0, 650.0]), geom, device="cpu")
+    k0 = 2.0 * np.pi / LAM
+    bad = torch.tensor([[-2.1 * k0, 0.0, 0.0]], dtype=good.dtype)
+    q = torch.cat([good, bad]).reshape(1, 3, 3)
+    r, c = qlab_to_pixel(q, geom, device="cpu", on_nonconvergence="nan")
+    assert r.shape == (1, 3) and c.shape == (1, 3)
+    assert np.isnan(r.numpy()[0, 2]) and not np.isnan(r.numpy()[0, :2]).any()
+    r1, _ = qlab_to_pixel(good[0], geom, device="cpu", on_nonconvergence="nan")   # 0-d batch
+    assert r1.shape == () and np.isfinite(float(r1))
+
+
+def test_nan_mode_returns_nan_instead_of_raising_when_nothing_converges():
+    geom = _geom(tx=0.1489, ty=0.3729)
+    q = pixel_to_qlab(ROWS, COLS, geom, device="cpu")
+    r, c = qlab_to_pixel(q, geom, max_iter=1, tol_px=1e-12, device="cpu",
+                         on_nonconvergence="nan")
+    assert np.isnan(r.numpy()).all() and np.isnan(c.numpy()).all()
+
+
+def test_nan_mode_is_differentiable():
+    geom = _geom(tx=0.1489, ty=0.3729, p3=1e-4)
+    q = pixel_to_qlab(ROWS, COLS, geom, device="cpu", dtype=torch.float64).clone().requires_grad_(True)
+    r, c = qlab_to_pixel(q, geom, device="cpu", dtype=torch.float64, on_nonconvergence="nan")
+    (r.sum() + c.sum()).backward()
+    assert q.grad is not None and torch.isfinite(q.grad).all() and q.grad.abs().sum() > 0
+
+
+def test_on_nonconvergence_is_validated():
+    with pytest.raises(ValueError, match="on_nonconvergence"):
+        qlab_to_pixel(np.zeros((1, 3)), _geom(), device="cpu", on_nonconvergence="skip")
