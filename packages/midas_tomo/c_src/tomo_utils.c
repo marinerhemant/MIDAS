@@ -124,6 +124,32 @@ void RingCorrectionSingle(float *data, float ring_coeff,
   }
 }
 
+/* A file path may contain spaces, so its value is everything after the keyword,
+ * with surrounding whitespace removed. "%s" stopped at the first space and the
+ * engine then reported that it could not open the truncated name. A trailing
+ * comment must be written " # text": "run #2" stays part of a path. */
+static void readPathValue(const char *line, char *out, size_t outSize) {
+  const char *p = line;
+  while (*p != '\0' && !isspace((unsigned char)*p))
+    p++; /* the keyword */
+  while (isspace((unsigned char)*p))
+    p++;
+  size_t len = strlen(p);
+  for (size_t i = 1; i + 1 < len; i++) {
+    if (p[i] == '#' && isspace((unsigned char)p[i - 1]) &&
+        isspace((unsigned char)p[i + 1])) {
+      len = i;
+      break;
+    }
+  }
+  while (len > 0 && isspace((unsigned char)p[len - 1]))
+    len--;
+  if (len >= outSize)
+    len = outSize - 1;
+  memcpy(out, p, len);
+  out[len] = '\0';
+}
+
 /* This is the definition:
  * 1 dark(D_x),
  * 2 whites (W1_x, W2_x) and
@@ -307,13 +333,19 @@ int setGlobalOpts(char *inputFN, GLOBAL_CONFIG_OPTS *recon_info_record) {
         recon_info_record->saveReconSeparate = 1;
     }
     if (strncmp(aline, "dataFileName", strlen("dataFileName")) == 0) {
-      sscanf(aline, "%s %s", dummy, recon_info_record->DataFileName);
+      readPathValue(aline, recon_info_record->DataFileName,
+                    sizeof(recon_info_record->DataFileName));
     }
     if (strncmp(aline, "reconFileName", strlen("reconFileName")) == 0) {
-      sscanf(aline, "%s %s", dummy, recon_info_record->ReconFileName);
+      readPathValue(aline, recon_info_record->ReconFileName,
+                    sizeof(recon_info_record->ReconFileName));
     }
     if (strncmp(aline, "areSinos", strlen("areSinos")) == 0) {
-      sscanf(aline, "%s %ud", dummy, &recon_info_record->are_sinos);
+      /* through an int: scanning straight into the bool wrote 4 bytes into 1
+       * and cleared the flags stored after it */
+      int val;
+      if (sscanf(aline, "%s %d", dummy, &val) == 2)
+        recon_info_record->are_sinos = (val != 0);
     }
     if (strncmp(aline, "detXdim", strlen("detXdim")) == 0) {
       sscanf(aline, "%s %ud", dummy, &recon_info_record->det_xdim);
@@ -336,7 +368,8 @@ int setGlobalOpts(char *inputFN, GLOBAL_CONFIG_OPTS *recon_info_record) {
     }
     if (strncmp(aline, "thetaFileName", strlen("thetaFileName")) == 0) {
       arbThetas = 1;
-      sscanf(aline, "%s %s", dummy, recon_info_record->thetaFileName);
+      readPathValue(aline, recon_info_record->thetaFileName,
+                    sizeof(recon_info_record->thetaFileName));
     }
     if (strncmp(aline, "shiftValues", strlen("shiftValues")) == 0) {
       sscanf(aline, "%s %f %f %f", dummy, &recon_info_record->start_shift,
@@ -348,15 +381,26 @@ int setGlobalOpts(char *inputFN, GLOBAL_CONFIG_OPTS *recon_info_record) {
     }
     if (strncmp(aline, "slicesToProcess", strlen("slicesToProcess")) == 0) {
       sscanf(aline, "%s %s %s", dummy, slices, dummy);
+      /* A number is a slice index (or -1); anything else names a slice file,
+       * which, like the other paths, may contain spaces. */
+      char *numEnd;
+      (void)strtol(slices, &numEnd, 10);
+      if (numEnd == slices)
+        readPathValue(aline, slices, sizeof(slices));
     }
     if (strncmp(aline, "ExtraPad", strlen("ExtraPad")) == 0) {
       sscanf(aline, "%s %d", dummy, &recon_info_record->powerIncrement);
     }
     if (strncmp(aline, "AutoCentering", strlen("AutoCentering")) == 0) {
-      sscanf(aline, "%s %d", dummy, &recon_info_record->auto_centering);
+      /* through an int: scanning straight into the bool wrote 4 bytes into 1
+       * and cleared the flags stored after it */
+      int val;
+      if (sscanf(aline, "%s %d", dummy, &val) == 2)
+        recon_info_record->auto_centering = (val != 0);
     }
     if (strncmp(aline, "HDF5FileName", strlen("HDF5FileName")) == 0) {
-      sscanf(aline, "%s %s", dummy, recon_info_record->HDF5FileName);
+      readPathValue(aline, recon_info_record->HDF5FileName,
+                    sizeof(recon_info_record->HDF5FileName));
       recon_info_record->use_hdf5 = 1;
     }
     if (strncmp(aline, "ImageDatasetName", strlen("ImageDatasetName")) == 0) {
@@ -381,7 +425,8 @@ int setGlobalOpts(char *inputFN, GLOBAL_CONFIG_OPTS *recon_info_record) {
       sscanf(aline, "%s %d", dummy, &recon_info_record->stripeSmSize);
     }
     if (strncmp(aline, "stripeConfigFile", strlen("stripeConfigFile")) == 0) {
-      sscanf(aline, "%s %s", dummy, recon_info_record->stripeConfigFile);
+      readPathValue(aline, recon_info_record->stripeConfigFile,
+                    sizeof(recon_info_record->stripeConfigFile));
     }
   }
   fclose(fileParam);

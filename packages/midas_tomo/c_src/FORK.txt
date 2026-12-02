@@ -16,7 +16,17 @@ Deliberate divergences (e.g. the pocketfft FFT backend) must be recorded
 below with the reason.
 
 Deliberate divergences from the fork point:
-  (none yet)
+  - tomo_utils.c, setGlobalOpts: file-path values (dataFileName, reconFileName,
+    thetaFileName, HDF5FileName, stripeConfigFile, a slicesToProcess file) are
+    read as the rest of the line, not up to the first space (2026-12-01). A
+    working directory with a space in its name failed with "cannot open
+    dataFileName". A trailing comment after a path must be
+    written " # text"; other trailing text is now part of the path.
+  - tomo_utils.c, setGlobalOpts: areSinos and AutoCentering are scanned into an
+    int and then stored in their bool (2026-12-01). Scanning into the bool wrote
+    past it, so a parameter file with one of these lines after AutoCentering or
+    ringRemovalCoeff silently changed the reconstruction. TOMO/src has the same
+    lines.
 
 Build-flag constraint (discovered 2026-08-13, verified on chiltepin):
   tomo_gridrec.c defines Cnvlvnt() as C99 `inline` with a matching `inline`

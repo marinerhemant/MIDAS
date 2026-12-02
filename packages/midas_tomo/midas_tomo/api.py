@@ -223,7 +223,9 @@ def run_tomo(
     shifts : float or (start, end, step)
         Rotation-axis shift, or a range to sweep. Any count >= 1, odd or
         even, e.g. ``(-10, 10, 1)`` for 21 shifts. Sign: the axis is at
-        detector column ``xdim/2 - shift``. In the output the axis sits at
+        detector column ``ceil(xdim/2) - shift`` (``xdim/2 - shift`` for an
+        even width; half a column further for an odd one). In the output the
+        axis sits at
         ``(iy, ix) = (X/2 - 1, X/2 - 1 - round(shift))`` with *auto_centering*
         (the default), ``(X/2 - 1, X/2 - 1)`` without it -- not at ``X/2``.
     filter_nr : int

@@ -17,6 +17,7 @@ paths. Passing relative ones is a silent-wrong-answer trap, not an error.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from math import ceil, floor, log2
 from pathlib import Path
@@ -95,7 +96,7 @@ class TomoConfig:
     shift_values: tuple[float, float, float] = (0.0, 0.0, 1.0)
     do_log: bool = True                # C: doLogProj = 1
     extra_pad: bool = False            # C: powerIncrement = 0
-    # C: auto_centering = 1. Axis (detector column det_xdim/2 - shift) lands at output pixel
+    # C: auto_centering = 1. Axis (detector column ceil(det_xdim/2) - shift) lands at output pixel
     # (iy, ix) = (N/2-1, N/2-1-round(shift)) when True, (N/2-1, N/2-1) when False; NOT at N/2.
     # Pinned by tests/test_axis_position.py.
     auto_centering: bool = True
@@ -321,10 +322,13 @@ class TomoConfig:
             key, vals = parts[0], parts[1:]
             if not vals:
                 continue
+            # A file path may contain spaces: it is the rest of the line, less
+            # a trailing " # comment" (the same rule as the C parser).
+            rest = re.split(r"\s#\s", line[len(key):].strip(), maxsplit=1)[0].strip()
             if key == "dataFileName":
-                cfg.data_file = vals[0]
+                cfg.data_file = rest
             elif key == "reconFileName":
-                cfg.recon_file = vals[0]
+                cfg.recon_file = rest
             elif key == "areSinos":
                 cfg.are_sinos = bool(int(vals[0]))
             elif key == "detXdim":
@@ -334,7 +338,7 @@ class TomoConfig:
             elif key == "filter":
                 cfg.filter_nr = int(vals[0])
             elif key == "thetaFileName":
-                cfg.theta_file = vals[0]
+                cfg.theta_file = rest
             elif key == "thetaRange":
                 cfg.theta_range = (float(vals[0]), float(vals[1]), float(vals[2]))
                 seen_range = True
@@ -352,7 +356,7 @@ class TomoConfig:
                 try:
                     cfg.slices_to_process = int(vals[0])
                 except ValueError:
-                    cfg.slices_to_process = vals[0]
+                    cfg.slices_to_process = rest
             # The C matches this with strncmp("ringRemovalCoeff"), so the
             # longer legacy spelling ringRemovalCoefficient matches too.
             elif key.startswith("ringRemovalCoeff"):
@@ -366,9 +370,9 @@ class TomoConfig:
             elif key == "stripeSmSize":
                 cfg.stripe_sm_size = int(vals[0])
             elif key == "stripeConfigFile":
-                cfg.stripe_config_file = vals[0]
+                cfg.stripe_config_file = rest
             elif key == "HDF5FileName":
-                cfg.hdf5_file = vals[0]
+                cfg.hdf5_file = rest
             elif key == "ImageDatasetName":
                 cfg.image_dataset = vals[0]
             elif key == "DarkDatasetName":

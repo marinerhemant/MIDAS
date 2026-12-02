@@ -46,3 +46,23 @@ def test_axis_without_auto_centering(tmp_path, xdim, shift):
     n, iy, ix = _axis_pixel(tmp_path, xdim, shift, False)
     assert iy == pytest.approx(n / 2 - 1, abs=0.2)
     assert ix == pytest.approx(n / 2 - 1, abs=0.2)
+
+
+@pytest.mark.parametrize("xdim,shift", [(128, 0.0), (127, 0.0), (95, -3.0), (63, 2.0)])
+def test_which_detector_column_is_the_axis(tmp_path, xdim, shift):
+    """A point on the rotation axis reconstructs to a point only when the
+    engine puts the axis in the same column; anywhere else it becomes a ring.
+    The column is ceil(xdim/2) - shift, so odd widths sit half a column off
+    ``xdim/2 - shift``."""
+    cols = np.arange(xdim)
+
+    def peak(axis_col, tag):
+        sino = np.tile(np.exp(-0.5 * ((cols - axis_col) / 0.8) ** 2).astype(np.float32),
+                       (len(THETAS), 1))
+        return run_tomo_from_sinos(sino, tmp_path / tag, THETAS, shifts=shift, do_log=False,
+                                   n_cpus=2)[0, 0].max()
+
+    right = (xdim + xdim % 2) / 2 - shift
+    best = peak(right, "right")
+    for d in (-1.0, -0.5, 0.5, 1.0):
+        assert peak(right + d, f"off{d}") < 0.95 * best, d
