@@ -66,11 +66,15 @@ try:
     from midas_integrate._mapper_numba import (
         map_kernel as _numba_map_kernel,
         map_kernel_subpixel as _numba_map_kernel_subpixel,
+        bin_edges_sorted as _bin_edges_sorted,
+        eta_trig_tables as _eta_trig_tables,
+        pack_pxlist as _numba_pack_pxlist,
     )
     HAVE_NUMBA = True
 except ImportError:
     _numba_map_kernel = None
     _numba_map_kernel_subpixel = None
+    _numba_pack_pxlist = None
     HAVE_NUMBA = False
 
 
@@ -289,6 +293,43 @@ def _inverse_transform_pixel_arrays(
     return raw_y, raw_z
 
 
+# Pixels per chunk of the corner transform (~25 MB per float64 temporary).
+_CORNER_CHUNK_PIXELS = 1 << 18
+
+
+def _corner_threads() -> int:
+    """Worker threads for the corner transform (override: MIDAS_MAP_THREADS)."""
+    import os
+    env = os.environ.get("MIDAS_MAP_THREADS")
+    if env:
+        try:
+            return max(1, int(env))
+        except ValueError:
+            pass
+    return max(1, min(8, os.cpu_count() or 1))
+
+
+def _stable_argsort_nonneg(keys: np.ndarray) -> np.ndarray:
+    """``np.argsort(keys, kind="stable")`` for non-negative int64 keys.
+
+    A stable sort's permutation is unique, so two stable 16-bit LSD radix
+    passes (numpy sorts 16-bit integers by radix, in O(n)) return exactly the
+    permutation the 64-bit stable sort would, several times faster.
+    """
+    n = keys.shape[0]
+    if n < (1 << 16):
+        return np.argsort(keys, kind="stable")
+    kmin = int(keys.min())
+    kmax = int(keys.max())
+    if kmin < 0 or kmax >= (1 << 32):
+        return np.argsort(keys, kind="stable")
+    o1 = np.argsort((keys & 0xFFFF).astype(np.uint16), kind="stable")
+    if kmax < (1 << 16):
+        return o1
+    hi = (keys[o1] >> 16).astype(np.uint16)
+    return o1[np.argsort(hi, kind="stable")]
+
+
 def _per_pixel_corners_REta(
     *, NrPixelsY: int, NrPixelsZ: int,
     Ycen: float, Zcen: float, Lsd: float, RhoD: float, px: float,
@@ -297,32 +338,67 @@ def _per_pixel_corners_REta(
     parallax: float,
 ):
     """Compute (R, Eta) of all 4 corners of every pixel — vectorized."""
-    Yidx, Zidx = np.meshgrid(np.arange(NrPixelsY, dtype=np.float64),
-                             np.arange(NrPixelsZ, dtype=np.float64),
-                             indexing="xy")
+    # Row-chunked and threaded.  ``pixel_to_REta`` is purely elementwise, so a
+    # pixel's (R, Eta) does not depend on which chunk it is computed in: the
+    # output is bit-identical to one whole-array call.  Chunking bounds the
+    # ~20 full-size temporaries a whole-array call allocates (hundreds of MB
+    # on a large detector) and lets numpy, which releases the GIL inside its
+    # ufuncs, use several cores.
+    Yrow = np.arange(NrPixelsY, dtype=np.float64)
     R_corners = np.empty((NrPixelsZ, NrPixelsY, 4), dtype=np.float64)
     Eta_corners = np.empty((NrPixelsZ, NrPixelsY, 4), dtype=np.float64)
-    for c, (dy, dz) in enumerate(PIXEL_CORNER_OFFSETS):
-        Y = Yidx + dy
-        Z = Zidx + dz
-        R_c, E_c = pixel_to_REta(
-            Y, Z,
+    Rt_center = np.empty((NrPixelsZ, NrPixelsY), dtype=np.float64)
+    Eta_center = np.empty((NrPixelsZ, NrPixelsY), dtype=np.float64)
+    rows_per_chunk = max(1, _CORNER_CHUNK_PIXELS // max(NrPixelsY, 1))
+
+    # Neighbouring pixels share corners: the +0.5 corner of pixel i and the
+    # -0.5 corner of pixel i+1 are the same coordinate, exactly (integers
+    # +- 0.5 are exact in float64). So (R, Eta) is evaluated once on the
+    # (rows+1) x (NY+1) corner grid and gathered into the four corner slots,
+    # instead of four full passes; each value is the same elementwise call on
+    # the same input, so the result is bit-identical.
+    Ygrid = np.arange(NrPixelsY + 1, dtype=np.float64) + (-0.5)
+
+    def _do(z0: int) -> None:
+        z1 = min(z0 + rows_per_chunk, NrPixelsZ)
+        nz = z1 - z0
+        Zg, Yg = np.meshgrid(np.arange(z0, z1 + 1, dtype=np.float64) + (-0.5),
+                             Ygrid, indexing="ij")
+        Rg, Eg = pixel_to_REta(
+            Yg, Zg,
             Ycen=Ycen, Zcen=Zcen, TRs=TRs, Lsd=Lsd, RhoD=RhoD, px=px,
             p0=p[0], p1=p[1], p2=p[2], p3=p[3], p4=p[4], p5=p[5],
             p6=p[6], p7=p[7], p8=p[8], p9=p[9], p10=p[10], p11=p[11],
             p12=p[12], p13=p[13], p14=p[14],
             parallax=parallax,
         )
-        R_corners[..., c] = R_c
-        Eta_corners[..., c] = E_c
-    Rt_center, Eta_center = pixel_to_REta(
-        Yidx, Zidx,
-        Ycen=Ycen, Zcen=Zcen, TRs=TRs, Lsd=Lsd, RhoD=RhoD, px=px,
-        p0=p[0], p1=p[1], p2=p[2], p3=p[3], p4=p[4], p5=p[5],
-        p6=p[6], p7=p[7], p8=p[8], p9=p[9], p10=p[10], p11=p[11],
-        p12=p[12], p13=p[13], p14=p[14],
-        parallax=parallax,
-    )
+        for c, (dy, dz) in enumerate(PIXEL_CORNER_OFFSETS):
+            oy = 0 if dy < 0 else 1
+            oz = 0 if dz < 0 else 1
+            R_corners[z0:z1, :, c] = Rg[oz:oz + nz, oy:oy + NrPixelsY]
+            Eta_corners[z0:z1, :, c] = Eg[oz:oz + nz, oy:oy + NrPixelsY]
+        Zc, Yc = np.meshgrid(np.arange(z0, z1, dtype=np.float64), Yrow,
+                             indexing="ij")
+        Rc, Ec = pixel_to_REta(
+            Yc, Zc,
+            Ycen=Ycen, Zcen=Zcen, TRs=TRs, Lsd=Lsd, RhoD=RhoD, px=px,
+            p0=p[0], p1=p[1], p2=p[2], p3=p[3], p4=p[4], p5=p[5],
+            p6=p[6], p7=p[7], p8=p[8], p9=p[9], p10=p[10], p11=p[11],
+            p12=p[12], p13=p[13], p14=p[14],
+            parallax=parallax,
+        )
+        Rt_center[z0:z1] = Rc
+        Eta_center[z0:z1] = Ec
+
+    starts = list(range(0, NrPixelsZ, rows_per_chunk))
+    n_workers = min(_corner_threads(), len(starts))
+    if n_workers > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            list(ex.map(_do, starts))
+    else:
+        for z0 in starts:
+            _do(z0)
     return R_corners, Eta_corners, Rt_center, Eta_center
 
 
@@ -445,6 +521,31 @@ def _build_map_python(
     return bin_entries, bin_mask_flag
 
 
+
+def _pack_numba_entries(out_arr, per_row_count, n_bins):
+    """pxList / counts / offsets from ``map_kernel`` output via ``pack_pxlist``.
+
+    Same arrays as the generic flatten + stable argsort + cast path, without
+    materialising the flattened, sorted copy. Returns None when the fast path
+    does not apply (then the caller runs the generic path).
+    """
+    if _numba_pack_pxlist is None or n_bins <= 0:
+        return None
+    import numba
+    n_entries = int(per_row_count.sum())
+    NZ = int(out_arr.shape[0])
+    # One (n_chunks, n_bins) int64 count table; keep it under ~256 MB.
+    n_chunks = max(1, min(int(numba.get_num_threads()), NZ,
+                          (256 << 20) // max(8 * n_bins, 1)))
+    pxList = np.empty(n_entries, dtype=PXLIST_DTYPE)
+    counts, offsets, ok = _numba_pack_pxlist(
+        out_arr, np.ascontiguousarray(per_row_count, dtype=np.int64),
+        int(n_bins), int(n_chunks), pxList)
+    if not ok:
+        return None
+    return pxList, counts.astype(np.int32), offsets.astype(np.int32)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Main entry point
 # ─────────────────────────────────────────────────────────────────────────────
@@ -462,6 +563,7 @@ def build_map(
     verbose: bool = False,
     use_numba: Optional[bool] = None,
     per_row_max_entries: Optional[int] = None,
+    r_bin_subset: Optional[np.ndarray] = None,
 ) -> BuildMapResult:
     """Build the full pixel→(R, Eta) bin mapping from an IntegrationParams.
 
@@ -500,6 +602,13 @@ def build_map(
                 ``estimate_per_row_max`` — a fixed guess silently drops
                 entries at fine ``RBinSize``. Override only to cap memory,
                 and check the truncation warning if you do.
+        r_bin_subset: optional sorted, unique indices into the full R-bin
+                grid; only those R bins (with every eta bin) are mapped, and
+                bin ``k * n_eta + e`` of the result is R bin
+                ``r_bin_subset[k]``. A (pixel, bin) overlap does not depend
+                on the other bins, so each kept bin's entries are exactly the
+                full map's, in the same order. Used by the calibration
+                E-step, which only reads the bins around each ring.
         verbose: Print progress.
     """
     params.validate()
@@ -544,6 +653,16 @@ def build_map(
             params.RMin, params.EtaMin, n_r_bins, n_eta_bins,
             params.RBinSize, params.EtaBinSize,
         )
+
+    if r_bin_subset is not None:
+        sub = np.asarray(r_bin_subset, dtype=np.int64)
+        if sub.ndim != 1 or (sub.size and (sub.min() < 0 or sub.max() >= r_lo.size)):
+            raise ValueError("r_bin_subset must be 1-D indices into the R-bin grid")
+        if sub.size > 1 and not bool(np.all(sub[1:] > sub[:-1])):
+            raise ValueError("r_bin_subset must be sorted and unique")
+        r_lo = r_lo[sub]
+        r_hi = r_hi[sub]
+        n_r_bins = int(sub.size)
 
     if verbose:
         backend = ("numba" if (use_numba if use_numba is not None
@@ -704,6 +823,10 @@ def build_map(
                 raw_y_arr.astype(np.float64),
                 raw_z_arr.astype(np.float64),
                 int(per_row_max_entries),
+                # Bisection instead of a scan over every bin; same entries in
+                # the same order (see map_kernel). Needs monotone edges.
+                int(_bin_edges_sorted(r_lo, r_hi, eta_lo, eta_hi)),
+                *_eta_trig_tables(eta_lo, eta_hi),
             )
         # Truncation silently drops map entries. Both `frac` and `areaWeight`
         # go together so a normalised profile can still look plausible, while
@@ -725,34 +848,39 @@ def build_map(
         # Each entry is (bin_idx, raw_y, raw_z, frac, deltaR, area)
         if verbose:
             print(f"[mapper] flattening {int(per_row_count.sum()):,} entries…")
-        all_entries = []
-        for j in range(NZ):
-            n = int(per_row_count[j])
-            if n > 0:
-                all_entries.append(out_arr[j, :n])
-        if all_entries:
-            flat = np.concatenate(all_entries, axis=0)
-        else:
-            flat = np.zeros((0, 6), dtype=np.float64)
-
-        bin_idx = flat[:, 0].astype(np.int64)
-        # Sort by bin to make pxList contiguous per bin
-        order = np.argsort(bin_idx, kind="stable")
-        flat = flat[order]
-        bin_idx = bin_idx[order]
-
         n_bins = n_r_bins * n_eta_bins
-        counts = np.bincount(bin_idx, minlength=n_bins).astype(np.int32)
-        offsets = np.zeros(n_bins, dtype=np.int32)
-        if n_bins > 0:
-            offsets[1:] = np.cumsum(counts[:-1], dtype=np.int32)
+        packed = _pack_numba_entries(out_arr, per_row_count, n_bins)
+        if packed is not None:
+            pxList, counts, offsets = packed
+        else:
+            all_entries = []
+            for j in range(NZ):
+                n = int(per_row_count[j])
+                if n > 0:
+                    all_entries.append(out_arr[j, :n])
+            if all_entries:
+                flat = np.concatenate(all_entries, axis=0)
+            else:
+                flat = np.zeros((0, 6), dtype=np.float64)
 
-        pxList = np.empty(flat.shape[0], dtype=PXLIST_DTYPE)
-        pxList["y"]          = flat[:, 1].astype(np.float32)
-        pxList["z"]          = flat[:, 2].astype(np.float32)
-        pxList["frac"]       = flat[:, 3].astype(np.float64)
-        pxList["deltaR"]     = flat[:, 4].astype(np.float32)
-        pxList["areaWeight"] = flat[:, 5].astype(np.float32)
+            bin_idx = flat[:, 0].astype(np.int64)
+            # Sort by bin to make pxList contiguous per bin
+            order = _stable_argsort_nonneg(bin_idx)
+            flat = flat[order]
+            bin_idx = bin_idx[order]
+
+            n_bins = n_r_bins * n_eta_bins
+            counts = np.bincount(bin_idx, minlength=n_bins).astype(np.int32)
+            offsets = np.zeros(n_bins, dtype=np.int32)
+            if n_bins > 0:
+                offsets[1:] = np.cumsum(counts[:-1], dtype=np.int32)
+
+            pxList = np.empty(flat.shape[0], dtype=PXLIST_DTYPE)
+            pxList["y"]          = flat[:, 1].astype(np.float32)
+            pxList["z"]          = flat[:, 2].astype(np.float32)
+            pxList["frac"]       = flat[:, 3].astype(np.float64)
+            pxList["deltaR"]     = flat[:, 4].astype(np.float32)
+            pxList["areaWeight"] = flat[:, 5].astype(np.float32)
         backend_label = "numba"
     else:
         # Pure-Python fallback

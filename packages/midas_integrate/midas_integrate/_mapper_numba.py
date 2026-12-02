@@ -277,6 +277,74 @@ def _pixel_bin_area(quad_y: np.ndarray, quad_z: np.ndarray,
     return a if a > 0.0 else 0.0
 
 
+@njit(cache=True, inline="always")
+def _first_ge(a: np.ndarray, x: float) -> int:
+    """First index i with ``a[i] >= x`` (``a`` non-decreasing); len(a) if none.
+
+    For a NaN ``x`` no comparison is true and this returns 0.
+    """
+    lo = 0
+    hi = a.shape[0]
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if a[mid] < x:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@njit(cache=True, inline="always")
+def _first_gt(a: np.ndarray, x: float) -> int:
+    """First index i with ``a[i] > x`` (``a`` non-decreasing); len(a) if none.
+
+    For a NaN ``x`` no comparison is true and this returns 0.
+    """
+    lo = 0
+    hi = a.shape[0]
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if a[mid] <= x:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+def bin_edges_sorted(*edges: np.ndarray) -> bool:
+    """True when every edge array is non-decreasing and NaN-free.
+
+    That is the condition under which ``map_kernel`` may locate a pixel's
+    candidate bins by binary search instead of scanning every bin: the bins
+    a scan keeps (``r_hi >= rmin and r_lo <= rmax``) are then exactly one
+    contiguous index range, found by bisection, and visited in the same
+    increasing order. A NaN anywhere makes every comparison false, so the
+    check fails and the kernel keeps the scan.
+    """
+    for e in edges:
+        e = np.asarray(e, dtype=np.float64)
+        if e.size > 1 and not bool(np.all(e[1:] >= e[:-1])):
+            return False
+        if e.size and not bool(np.all(np.isfinite(e))):
+            return False
+    return True
+
+
+def eta_trig_tables(eta_lo: np.ndarray, eta_hi: np.ndarray):
+    """``sin`` and ``cos`` of every eta bin edge, for ``map_kernel``.
+
+    Evaluated with Python's ``math`` (the platform libm, scalar), which is
+    what the kernel's own ``math.sin(EtaMin * DEG2RAD)`` lowers to, so each
+    table value has the same bits as the call it replaces.
+    """
+    lo = [float(x) * DEG2RAD for x in np.asarray(eta_lo, dtype=np.float64)]
+    hi = [float(x) * DEG2RAD for x in np.asarray(eta_hi, dtype=np.float64)]
+    return (np.array([math.sin(x) for x in lo], dtype=np.float64),
+            np.array([math.cos(x) for x in lo], dtype=np.float64),
+            np.array([math.sin(x) for x in hi], dtype=np.float64),
+            np.array([math.cos(x) for x in hi], dtype=np.float64))
+
+
 @njit(cache=True, parallel=True)
 def map_kernel(
     R_corners: np.ndarray,        # (NZ, NY, 4)
@@ -299,12 +367,27 @@ def map_kernel(
     raw_y_arr: np.ndarray,        # (NZ, NY) — pre-applied inverse-transform pixel Y
     raw_z_arr: np.ndarray,        # (NZ, NY) — pre-applied inverse-transform pixel Z
     per_row_max: int,
+    bins_sorted: int,             # 1: r_lo/r_hi/eta_lo/eta_hi pass bin_edges_sorted()
+    sin_lo: np.ndarray,           # (n_eta,) eta_trig_tables(): sin/cos of eta_lo,
+    cos_lo: np.ndarray,           #   eta_hi in radians, one value per eta bin
+    sin_hi: np.ndarray,
+    cos_hi: np.ndarray,
 ):
     """Returns:
       out_arr      shape (NZ, per_row_max, 6) — (bin_idx, raw_y, raw_z, frac, deltaR, area) per entry
                    Only the first `per_row_count[j]` entries of each row are valid.
       per_row_count (NZ,) int64
       bin_mask_local (n_r_bins * n_eta_bins,) int32 — 1 where any masked pixel touched bin
+
+    ``bins_sorted=1`` finds each pixel's candidate R and eta bins by bisection
+    instead of testing every bin. It visits exactly the bins the scan would
+    keep, in the same increasing order, so the output is identical; it only
+    skips the bins the scan would have rejected. The caller must have checked
+    the edges with ``bin_edges_sorted``.
+
+    The bin corners use ``sin/cos(eta * DEG2RAD)`` from ``eta_trig_tables``
+    (one evaluation per eta bin) instead of eight libm calls per
+    (pixel, bin) pair; the products are formed exactly as before.
     """
     out_arr = np.zeros((NrPixelsZ, per_row_max, 6), dtype=np.float64)
     per_row_count = np.zeros(NrPixelsZ, dtype=np.int64)
@@ -318,6 +401,13 @@ def map_kernel(
         bin_z = np.empty(4, dtype=np.float64)
         quad_y = np.empty(4, dtype=np.float64)
         quad_z = np.empty(4, dtype=np.float64)
+        # Candidate eta bins of the current pixel, in increasing order.
+        eta_cand = np.empty(n_eta_bins, dtype=np.int64)
+        n_eta_cand = 0
+        if bins_sorted == 0:
+            for ke in range(n_eta_bins):
+                eta_cand[ke] = ke
+            n_eta_cand = n_eta_bins
         local = 0
         for i in range(NrPixelsY):
             # Permute the stored corners into perimeter order.
@@ -353,24 +443,78 @@ def map_kernel(
             # masked pixel handling
             is_masked = (mask_present == 1) and (mask[j, i] == 1.0)
 
+            # candidate Eta bins (handle ±360 wrap)
+            eta_lo_s = emi
+            eta_hi_s = ema
+            # A pixel that crosses the eta = +-180 seam (or contains the beam centre) has
+            # corners on both sides, so its (min, max) eta spans > 180 deg and says nothing
+            # about which bins it touches. Visit EVERY eta bin; the exact intersection below
+            # returns zero for the ones it misses. The previous unwrap built the interval
+            # [max corner, 360 + min corner], the INNER part of the true extent, so a bin
+            # that only the outermost corner reaches was never visited and its area was
+            # silently dropped (up to ~30% of a pixel at R ~ 4 px with 10 deg bins).
+            if (eta_hi_s - eta_lo_s) > 180.0:
+                eta_lo_s = -1.0e30
+                eta_hi_s = 1.0e30
+
+            # Candidate index ranges. The in-loop tests below are kept verbatim,
+            # so these ranges only have to CONTAIN every bin the tests accept;
+            # with sorted edges they contain exactly those bins.
+            kr_a = 0
+            kr_b = n_r_bins
+            if bins_sorted == 1:
+                # A NaN bound fails every "skip" comparison, so the scan keeps
+                # every bin on that side; mirror that.
+                if rmi == rmi:
+                    kr_a = _first_ge(r_hi, rmi)
+                if rma == rma:
+                    kr_b = _first_gt(r_lo, rma)
+                # The eta test is the union of three windows (the pixel's
+                # extent and its +-360 images). Each is a contiguous index
+                # range; visit their union once, in increasing bin order. A
+                # NaN extent makes every window test false: no candidates.
+                n_eta_cand = 0
+                if eta_lo_s == eta_lo_s and eta_hi_s == eta_hi_s:
+                    s0 = _first_ge(eta_hi, eta_lo_s)
+                    e0 = _first_gt(eta_lo, eta_hi_s)
+                    s1 = _first_ge(eta_hi, eta_lo_s + 360.0)
+                    e1 = _first_gt(eta_lo, eta_hi_s + 360.0)
+                    s2 = _first_ge(eta_hi, eta_lo_s - 360.0)
+                    e2 = _first_gt(eta_lo, eta_hi_s - 360.0)
+                    if s1 < s0:
+                        s0, s1 = s1, s0
+                        e0, e1 = e1, e0
+                    if s2 < s1:
+                        s1, s2 = s2, s1
+                        e1, e2 = e2, e1
+                    if s1 < s0:
+                        s0, s1 = s1, s0
+                        e0, e1 = e1, e0
+                    cur = 0
+                    for w in range(3):
+                        if w == 0:
+                            s = s0
+                            e = e0
+                        elif w == 1:
+                            s = s1
+                            e = e1
+                        else:
+                            s = s2
+                            e = e2
+                        if s < cur:
+                            s = cur
+                        for ke in range(s, e):
+                            eta_cand[n_eta_cand] = ke
+                            n_eta_cand += 1
+                        if e > cur:
+                            cur = e
+
             # candidate R bins
-            for kr in range(n_r_bins):
+            for kr in range(kr_a, kr_b):
                 if r_hi[kr] < rmi or r_lo[kr] > rma:
                     continue
-                # candidate Eta bins (handle ±360 wrap)
-                eta_lo_s = emi
-                eta_hi_s = ema
-                # A pixel that crosses the eta = +-180 seam (or contains the beam centre) has
-                # corners on both sides, so its (min, max) eta spans > 180 deg and says nothing
-                # about which bins it touches. Visit EVERY eta bin; the exact intersection below
-                # returns zero for the ones it misses. The previous unwrap built the interval
-                # [max corner, 360 + min corner], the INNER part of the true extent, so a bin
-                # that only the outermost corner reaches was never visited and its area was
-                # silently dropped (up to ~30% of a pixel at R ~ 4 px with 10 deg bins).
-                if (eta_hi_s - eta_lo_s) > 180.0:
-                    eta_lo_s = -1.0e30
-                    eta_hi_s = 1.0e30
-                for ke in range(n_eta_bins):
+                for ic in range(n_eta_cand):
+                    ke = eta_cand[ic]
                     in_range = False
                     if eta_hi[ke] >= eta_lo_s and eta_lo[ke] <= eta_hi_s:
                         in_range = True
@@ -392,14 +536,14 @@ def map_kernel(
                     EtaMax = eta_hi[ke]
 
                     # bin corners in (Y, Z)
-                    bin_y[0] = -RMin * math.sin(EtaMin * DEG2RAD)
-                    bin_z[0] =  RMin * math.cos(EtaMin * DEG2RAD)
-                    bin_y[1] = -RMin * math.sin(EtaMax * DEG2RAD)
-                    bin_z[1] =  RMin * math.cos(EtaMax * DEG2RAD)
-                    bin_y[2] = -RMax * math.sin(EtaMin * DEG2RAD)
-                    bin_z[2] =  RMax * math.cos(EtaMin * DEG2RAD)
-                    bin_y[3] = -RMax * math.sin(EtaMax * DEG2RAD)
-                    bin_z[3] =  RMax * math.cos(EtaMax * DEG2RAD)
+                    bin_y[0] = -RMin * sin_lo[ke]
+                    bin_z[0] =  RMin * cos_lo[ke]
+                    bin_y[1] = -RMin * sin_hi[ke]
+                    bin_z[1] =  RMin * cos_hi[ke]
+                    bin_y[2] = -RMax * sin_lo[ke]
+                    bin_z[2] =  RMax * cos_lo[ke]
+                    bin_y[3] = -RMax * sin_hi[ke]
+                    bin_z[3] =  RMax * cos_hi[ke]
 
                     area = _pixel_bin_area(quad_y, quad_z, bin_y, bin_z,
                                            RMin, RMax, EtaMin, EtaMax,
@@ -447,6 +591,65 @@ def map_kernel(
         per_row_count[j] = local
 
     return out_arr, per_row_count, bin_mask
+
+
+@njit(cache=True, parallel=True)
+def pack_pxlist(out_arr: np.ndarray, per_row_count: np.ndarray,
+                n_bins: int, n_chunks: int, pxlist: np.ndarray):
+    """Bin-major regroup of ``map_kernel`` output, written straight into ``pxlist``.
+
+    Equivalent to concatenating the valid rows of ``out_arr``, stable-sorting
+    them by bin, and casting the columns into the pxList record: a stable
+    counting sort produces the unique stable permutation, and each field is
+    cast exactly as ``ndarray.astype`` casts it. Rows are split into
+    ``n_chunks`` contiguous blocks; within a bin, entries keep block order,
+    then row order, then entry order, i.e. the original global order.
+
+    ``pxlist`` must be a PXLIST_DTYPE array with at least as many records as
+    there are valid entries. Returns ``(counts, offsets, ok)``; ``ok`` is
+    False (and ``pxlist`` untouched) if any bin index is not an integer in
+    ``[0, n_bins)``, in which case the caller must use the generic path.
+    """
+    NZ = out_arr.shape[0]
+    rows_per = (NZ + n_chunks - 1) // n_chunks
+    cnt = np.zeros((n_chunks, n_bins), dtype=np.int64)
+    bad = np.zeros(n_chunks, dtype=np.int64)
+    for c in prange(n_chunks):
+        j0 = c * rows_per
+        j1 = min(NZ, j0 + rows_per)
+        for j in range(j0, j1):
+            for e in range(per_row_count[j]):
+                v = out_arr[j, e, 0]
+                if not (v >= 0.0 and v < n_bins) or v != math.floor(v):
+                    bad[c] += 1
+                else:
+                    cnt[c, np.int64(v)] += 1
+    counts = np.zeros(n_bins, dtype=np.int64)
+    offsets = np.zeros(n_bins, dtype=np.int64)
+    if bad.sum() > 0:
+        return counts, offsets, False
+    run = 0
+    for b in range(n_bins):
+        offsets[b] = run
+        for c in range(n_chunks):
+            t = cnt[c, b]
+            cnt[c, b] = run             # first destination of block c in bin b
+            run += t
+        counts[b] = run - offsets[b]
+    for c in prange(n_chunks):
+        j0 = c * rows_per
+        j1 = min(NZ, j0 + rows_per)
+        for j in range(j0, j1):
+            for e in range(per_row_count[j]):
+                b = np.int64(out_arr[j, e, 0])
+                d = cnt[c, b]
+                cnt[c, b] = d + 1
+                pxlist[d].y = np.float32(out_arr[j, e, 1])
+                pxlist[d].z = np.float32(out_arr[j, e, 2])
+                pxlist[d].frac = out_arr[j, e, 3]
+                pxlist[d].deltaR = np.float32(out_arr[j, e, 4])
+                pxlist[d].areaWeight = np.float32(out_arr[j, e, 5])
+    return counts, offsets, True
 
 
 # ─────────────────────────────────────────────────────────────────────────────
