@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "midas-pipeline"
-version = "0.22.1"
+version = "0.22.2"
 description = "Unified MIDAS HEDM orchestrator. FF is the single-scan degeneracy of PF; one orchestrator, --scan-mode {ff,pf}."
 readme = "README.md"
 license = "BSD-3-Clause"
@@ -46,7 +46,7 @@ dependencies = [
     # to re-read Parameters.txt into an archive that already exists. Below the
     # floor that import fails at stage time, after the run has already started.
     # >=0.3.0: reads ESRF Bliss raw data and CBF sweeps with a Dark (ff_zip).
-    "midas-zipper>=0.5.0",                # raw → .MIDAS.zip ingest (pip-portable)
+    "midas-zipper>=0.6.1",                # raw → .MIDAS.zip ingest (pip-portable); >=0.6.1: a RawFolder with spaces
     # The FBP reconstruction backend. midas_pipeline.recon.fbp used to reach
     # it by a sys.path hop into <repo>/TOMO and a shell-out to the MIDAS_TOMO
     # C binary -- which only resolved from a source checkout, and depended on
