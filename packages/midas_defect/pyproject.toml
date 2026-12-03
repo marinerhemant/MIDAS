@@ -36,7 +36,9 @@ dependencies = [
     # Sibling MIDAS packages -- all reused via the MIDAS reuse map in
     # implementation_plan.md Section 2. Do NOT re-port their primitives.
     "midas-transforms>=0.1",     # det <-> q transforms, device/dtype resolution
-    "midas-hkls>=0.17.0",        # lattice math, structure factors, hkl enumeration (torch);
+    "midas-hkls>=0.18.0",        # lattice math, structure factors, hkl enumeration (torch);
+                                 # >=0.18.0: raster.reduce_one_position passes max_workers
+                                 # to refine_cell_joint, added there;
                                  # >=0.13.0: raster.raster_wide_asymmetry_sign_test calls
                                  # midas_hkls.asymmetry_sign_test, added there;
                                  # >=0.11 for centring_allowed, which rows.py now delegates to
