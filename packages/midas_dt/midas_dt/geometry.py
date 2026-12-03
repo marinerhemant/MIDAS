@@ -40,6 +40,7 @@ _INT_KEYS = (
 )
 #: Keys that may repeat or carry several values.
 _LIST_KEYS = ("rads", "etas", "Rcenters", "BC")
+_PATH_KEYS = ("RawFolder", "SeedFolder", "OutFolder", "Dark", "darkFN")
 _STR_KEYS = ("Ext", "ext", "FileStem", "fStem", "RawFolder", "SeedFolder",
              "OutFolder", "Dark", "darkFN")
 
@@ -330,6 +331,10 @@ def parse_legacy_params(path: str | Path) -> dict:
                 out[key] = float(vals[0])
             elif key in _LIST_KEYS:
                 out.setdefault(key, []).extend(float(v) for v in vals)
+            elif key in _PATH_KEYS:
+                # a folder name may contain spaces: take the rest of the line
+                rest = line[len(key):].strip()
+                out[key] = re.split(r"\s;(?=\s|;|$)", rest, maxsplit=1)[0].rstrip(";").rstrip()
             elif key in _STR_KEYS:
                 out[key] = vals[0]
             elif key == "RadiusToFit":

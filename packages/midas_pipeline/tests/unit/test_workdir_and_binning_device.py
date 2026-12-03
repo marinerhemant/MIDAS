@@ -79,3 +79,37 @@ def test_binning_device_override():
     assert _binning_device(_Ctx()) == "cuda"       # inherit by default
     _Cfg.binning_device = "cpu"
     assert _binning_device(_Ctx()) == "cpu"        # explicit override wins
+
+
+def test_a_raw_folder_with_a_space_is_not_cut(tmp_path: Path):
+    from midas_pipeline.discovery import _read_param
+
+    raw = tmp_path / "my raw  data"
+    (raw / "100").mkdir(parents=True)
+    layer = tmp_path / "LayerNr_1"
+    layer.mkdir()
+    (layer / "positions.csv").write_text("0.0\n1.0\n")
+    params = _params(tmp_path, raw)
+    params.write_text(params.read_text().replace(f"RawFolder {raw}", f"RawFolder {raw} ;  # raw"))
+    scans = iter_pf_scans(params_file=params, layer_dir=layer, layer_nr=1)
+    assert scans[0].scan_dir == raw / "100"
+    assert _read_param(params, "RawFolder", ".") == str(raw)
+    assert _read_param(params, "Padding", None) == "6"
+
+
+def test_raw_folder_ends_at_a_free_standing_semicolon(tmp_path: Path):
+    from midas_pipeline.discovery import _read_param
+
+    raw = tmp_path / "raw run"
+    (raw / "100").mkdir(parents=True)
+    layer = tmp_path / "LayerNr_1"
+    layer.mkdir()
+    (layer / "positions.csv").write_text("0.0\n1.0\n")
+    params = _params(tmp_path, raw)
+    params.write_text(params.read_text().replace(f"RawFolder {raw}", f"RawFolder {raw} ; note"))
+    assert iter_pf_scans(params_file=params, layer_dir=layer, layer_nr=1)[0].scan_dir == raw / "100"
+    assert _read_param(params, "RawFolder", ".") == str(raw)
+    params.write_text(params.read_text().replace(f"RawFolder {raw} ; note", "RawFolder ;"))
+    with pytest.raises(RuntimeError, match="empty RawFolder"):
+        iter_pf_scans(params_file=params, layer_dir=layer, layer_nr=1)
+    assert _read_param(params, "RawFolder", ".") == "."

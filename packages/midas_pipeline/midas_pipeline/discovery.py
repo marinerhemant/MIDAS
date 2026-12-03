@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import List, Tuple
 
 from ._logging import LOG
+from ._pf_scans import _path_value
 from .config import LayerSelection
 from .ff_seeding import patch_params_with_grains, resolve_grains_file_for_layer
 
@@ -91,6 +92,9 @@ def _patch_filestem(params_file: Path, file_stem: str) -> None:
     params_file.write_text("\n".join(new_lines).rstrip() + "\n")
 
 
+_PATH_VALUED = frozenset({"RawFolder"})
+
+
 def _read_param(path: Path, key: str, default: str | None) -> str | None:
     if not path.exists():
         return default
@@ -98,9 +102,11 @@ def _read_param(path: Path, key: str, default: str | None) -> str | None:
         line = raw.split("#", 1)[0].strip().rstrip(";").rstrip()
         if not line:
             continue
-        toks = line.split()
+        toks = line.split(None, 1)
         if toks[0] == key and len(toks) >= 2:
-            return toks[1].rstrip(";")
+            if key in _PATH_VALUED:            # a folder name may contain spaces
+                return _path_value(toks[1]) or default
+            return toks[1].split()[0].rstrip(";")
     return default
 
 

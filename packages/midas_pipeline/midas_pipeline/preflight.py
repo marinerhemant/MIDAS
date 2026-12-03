@@ -127,7 +127,7 @@ def check_inputs(cfg, layers: Optional[List[int]] = None) -> List[str]:
         return problems                      # user opted out of conversion
 
     # ---- 3. raw data + dark ---------------------------------------------
-    from ._pf_scans import parse_params_kv
+    from ._pf_scans import _path_value, parse_params_kv
     try:
         kv = parse_params_kv(pf)
     except Exception as e:                   # pragma: no cover - defensive
@@ -143,6 +143,9 @@ def check_inputs(cfg, layers: Optional[List[int]] = None) -> List[str]:
             + ", ".join(sorted(set(missing_keys))))
         return problems
     kv.setdefault("StartFileNrFirstLayer", kv.get("StartNr", "1"))
+    for key in ("RawFolder", "Dark"):          # read them as the zipper does
+        if key in kv:
+            kv[key] = _path_value(kv[key])
 
     raw_dir = Path(kv["RawFolder"])
     try:

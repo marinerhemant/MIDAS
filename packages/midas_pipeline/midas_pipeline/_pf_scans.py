@@ -91,6 +91,12 @@ def _float_field(kv: dict[str, str], key: str, default: Optional[float] = None) 
         return default
 
 
+def _path_value(rest: str) -> str:
+    """The path on a parameter line: everything up to a free-standing ``;``,
+    less a ``;`` that closes it. Inner spaces are part of the name."""
+    return re.split(r"\s;(?=\s|;|$)", rest.strip(), maxsplit=1)[0].rstrip(";").rstrip()
+
+
 def _str_field(kv: dict[str, str], key: str, default: str = "") -> str:
     if key not in kv:
         return default
@@ -238,7 +244,11 @@ def iter_pf_scans(
     if raw_dir is not None:
         raw_root = Path(raw_dir)
     elif "RawFolder" in kv:
-        raw_root = Path(kv["RawFolder"].split()[0])
+        raw = _path_value(kv["RawFolder"])
+        if not raw:
+            # not a ValueError: zip_convert soft-skips those
+            raise RuntimeError("_pf_scans: Parameters.txt has an empty RawFolder.")
+        raw_root = Path(raw)
     else:
         raw_root = layer_dir
 

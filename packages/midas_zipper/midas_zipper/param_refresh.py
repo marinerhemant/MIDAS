@@ -228,8 +228,8 @@ class RefreshReport:
 def _fmt(arr: np.ndarray) -> str:
     """Compact one-line rendering of a parameter value for the log."""
     a = np.asarray(arr)
-    if a.dtype.kind == "S":
-        return repr(b"".join(a.flatten().tolist()).decode("utf-8", "replace"))
+    if a.dtype.kind in "SU":
+        return repr(_as_text(a))
     flat = a.flatten()
     if flat.size == 1:
         return f"{flat[0]:g}" if a.dtype.kind in "fiu" else str(flat[0])
@@ -314,11 +314,22 @@ def _read_stored(root, full_key: str) -> Optional[np.ndarray]:
         return None
 
 
+def _as_text(arr: np.ndarray) -> str:
+    """A stored or new string value as one line, without a closing ``;``.
+
+    Archives written before path values were read whole hold such a value as a
+    list of words (``['/data/run', ';']``) or with the ``;`` attached.
+    """
+    words = [w.decode("utf-8", "replace") if isinstance(w, bytes) else str(w)
+             for w in np.asarray(arr).flatten().tolist()]
+    return " ".join(words).rstrip(";").rstrip()
+
+
 def _differs(old: Optional[np.ndarray], new: np.ndarray) -> bool:
     if old is None:
         return True
-    if old.shape != new.shape:
-        return True
+    if old.shape != new.shape or (old.dtype.kind == "U" and new.dtype.kind != "U"):
+        return True                      # a word list an older build made of a path
     if old.dtype.kind == "S" or new.dtype.kind == "S":
         return [bytes(x) for x in old.flatten()] != [bytes(x) for x in new.flatten()]
     # Exact comparison on purpose: the question is "did the user edit this",
@@ -351,6 +362,12 @@ def diff_analysis_params(
             continue
         change = ParamChange(p.source_key, p.full_key, old, p.value)
         if p.source_key in BAKED_IN_KEYS:
+            # These cannot be patched, so an older way of writing the same value
+            # must not demand a rebuild. Other keys are rewritten: their
+            # consumers read the stored string literally.
+            if (old is not None and old.dtype.kind in "SU" and p.value.dtype.kind == "S"
+                    and _as_text(old) == _as_text(p.value)):
+                continue
             baked_in.append(change)
         else:
             refreshable.append(change)

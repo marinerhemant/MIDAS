@@ -98,8 +98,30 @@ def print_zarr_chunk_details(filepath):
         print(f"Error Type: {type(e).__name__}")
 
 
+def _path_keys():
+    """Parameter-file keys whose value is a file or folder path."""
+    from midas_params.registry import PARAMS
+    from midas_params.schema import ParamType
+
+    # MaskFN, DarkFN, darkFN and dataFN are opened as files here but are not
+    # registered as keys of their own.
+    return ({p.name for p in PARAMS if p.type == ParamType.PATH}
+            | {"darkFN", "DarkFN", "dataFN", "MaskFN"})
+
+
+def _path_value(rest):
+    """The path on a parameter line: everything up to a free-standing ``;``,
+    less a ``;`` that closes it."""
+    return re.split(r"\s;(?=\s|;|$)", rest, maxsplit=1)[0].rstrip(";").rstrip()
+
+
 def parse_parameter_file(filename):
-    """Reads the parameter file into a dictionary, handling multi-entry keys."""
+    """Reads the parameter file into a dictionary, handling multi-entry keys.
+
+    A path value is the rest of the line up to a free-standing or closing ``;``,
+    so a folder with a space in its name is not cut at the space.
+    """
+    path_keys = _path_keys()
     params = {}
     try:
         with open(filename, 'r') as f:
@@ -115,6 +137,15 @@ def parse_parameter_file(filename):
                 parts = cleaned_line.split()
                 if not parts: continue
                 key, values = parts[0], parts[1:]
+                if key in path_keys and values:
+                    values = [_path_value(cleaned_line[len(key):].strip())]
+                    if key not in params:
+                        params[key] = values[0]
+                    else:
+                        if not isinstance(params[key], list):
+                            params[key] = [params[key]]
+                        params[key].append(values[0])
+                    continue
                 processed_values = []
                 for v in values:
                     # This regex handles integers and floats correctly
