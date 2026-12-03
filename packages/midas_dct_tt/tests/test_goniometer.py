@@ -97,6 +97,55 @@ def test_G_along_the_beam_is_rejected_not_silently_wrong(T):
         topotomo_tilts(G, T)
 
 
+def _beam_parallel_setups(B):
+    """``(U, T, hkl)`` whose ``G`` lies along the beam after ``T``, exactly or to rounding."""
+    T = instrument_transformation(*INSTRUMENT_OFFSETS_ID11)
+    c, s = math.cos(math.radians(90.0)), math.sin(math.radians(90.0))   # c ~ 6e-17, not 0
+    Rz90 = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    setups = [(np.eye(3), np.eye(3), (1, 0, 0)),      # no stage offsets, reference orientation
+              (T, T, (1, 0, 0)),                      # a* brought onto the beam by the ID11 offsets
+              (Rz90, np.eye(3), (1, -2, 0))]          # hexagonal (1,-2,0) is along -y; float rotation
+    for U, T_, hkl in setups:                         # the premise, checked rather than assumed
+        Gs = T_.T @ (U @ (B @ np.array(hkl, float)))
+        assert math.hypot(Gs[1], Gs[2]) < 1e-12 * abs(Gs[0])
+    return setups
+
+
+def test_beam_parallel_reflection_does_not_abort_reachability(B):
+    """``topotomo_tilts`` raises for that one ``G``; the enumeration must not.
+
+    Only ``|low| = 90`` aligns a beam-parallel ``G`` (``up`` is free), so it is
+    out of reach below a 90 deg ``low`` envelope and reported at 90 deg.
+    """
+    for U, T, hkl in _beam_parallel_setups(B):
+        G = U @ (B @ np.array(hkl, float))
+        with pytest.raises(ValueError, match="degenerate"):
+            topotomo_tilts(G, T)
+        tight = reachable_reflections(U, B, LAM_A, envelope=30.0, T=T, unique=False)
+        assert hkl not in {h for h, _, _ in tight}
+        assert tight, "the other reflections are still enumerated"
+        for env in (89.999, (90.0, 89.999)):
+            assert hkl not in {h for h, _, _ in reachable_reflections(
+                U, B, LAM_A, envelope=env, T=T, unique=False)}
+        for env in (90.0, (0.0, 90.0)):
+            wide = {h: (up, low) for h, up, low in reachable_reflections(
+                U, B, LAM_A, envelope=env, T=T, unique=False)}
+            up, low = wide[hkl]
+            assert (up, low) == (0.0, 90.0)
+            assert _aligned(G, T, up, low) < 1e-9
+            assert wide[tuple(-x for x in hkl)] == (up, low)    # Friedel partner
+        assert best_reachable_pair(U, B, LAM_A, envelope=30.0, T=T) is not None
+
+
+def test_beam_parallel_limit_matches_a_slightly_tilted_crystal(B):
+    """Just off the beam the generic solution already needs ``|low| -> 90``."""
+    for U, T, hkl in _beam_parallel_setups(B):
+        for eps in (1e-6, -1e-6):
+            Up = _ry(eps) @ U
+            _, low = topotomo_tilts(Up @ (B @ np.array(hkl, float)), T)
+            assert abs(low) == pytest.approx(90.0, abs=1e-4)
+
+
 def test_instrument_transformation_order_is_not_symmetric():
     a = instrument_transformation(-1.2, 0.7, 90.0)
     b = instrument_transformation(0.7, -1.2, 90.0)
