@@ -74,8 +74,25 @@ def run(ctx: StageContext) -> StageResult:
         return stub_run("peakfit", ctx)
 
     if ctx.is_pf:
+        if getattr(ctx.config, "uq", False):
+            raise NotImplementedError(
+                "peakfit(PF): input-uncertainty propagation (--uq) is FF-only")
         return _run_pf(ctx, started, peakfit_run)
     return _run_ff(ctx, started, peakfit_run)
+
+
+def _uq_kwargs(cfg) -> dict:
+    """peakfit kwargs for input-uncertainty propagation; {} keeps the legacy call."""
+    if not getattr(cfg, "uq", False):
+        return {}
+    # When the archive was built from raw HDF5, zip_convert copied the raw
+    # --sigma-dataset into it as exchange/sigma, so the archive default applies.
+    ds = cfg.sigma_dataset if (cfg.sigma_file or cfg.zarr_path) else None
+    return dict(input_sigma="on", sigma_file=cfg.sigma_file,
+                sigma_dataset=ds, sigma_const=cfg.sigma_const,
+                abs_error_bound=cfg.abs_error_bound,
+                input_sigma_mc=cfg.input_sigma_mc,
+                input_sigma_mc_max_iter=cfg.input_sigma_mc_max_iter)
 
 
 def _run_ff(ctx: StageContext, started: float, peakfit_run) -> StageResult:
@@ -93,11 +110,32 @@ def _run_ff(ctx: StageContext, started: float, peakfit_run) -> StageResult:
         written.append(target)
         offset = omega_offsets.get(Path(zip_path), 0.0)
         marker = out_dir / "Temp" / _OMEGA_OFFSET_MARKER
-        if target.exists():
+        cov = out_dir / "Temp" / "AllPeaks_PS_cov.bin"
+        uq = getattr(cfg, "uq", False)
+        if target.exists() and uq and not cov.exists():
+            # Resumed with --uq onto peaks fitted without it: the fitted values
+            # would not change, but the per-peak sigma has to be computed.
+            LOG.info("peakfit(FF): --uq but %s has no AllPeaks_PS_cov.bin; "
+                     "refitting to propagate the input uncertainty.", target.parent)
+        elif target.exists():
             _check_offset_not_stale(marker, offset, out_dir)
+            if not uq and cov.exists():
+                # Resumed without --uq onto a --uq run: drop the sigma sidecar
+                # so merge / fit_setup do not carry it forward.
+                cov.unlink()
+                LOG.info("peakfit(FF): no --uq; removed %s from an earlier "
+                         "--uq run.", cov)
             LOG.info("peakfit(FF): %s already exists; skip.", target)
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
+        if uq and cfg.run_sr:
+            raise NotImplementedError(
+                "peakfit(FF): --uq is not supported with SR-MIDAS; drop one of them.")
+        if uq and ctx.is_multi_detector and cfg.sigma_file:
+            raise ValueError(
+                "peakfit(FF): --sigma-file names one file but this is a "
+                "multi-detector run; put each panel's sigma in its own zip "
+                "(exchange/sigma) instead.")
         if offset and cfg.run_sr:
             raise NotImplementedError(
                 f"peakfit(FF): detector omega_offset_deg={offset:g} is not "
@@ -133,6 +171,7 @@ def _run_ff(ctx: StageContext, started: float, peakfit_run) -> StageResult:
             # runs.
             progress_cb=(ctx.progress.update if ctx.progress else None),
             **({"omega_offset_deg": offset} if offset else {}),
+            **_uq_kwargs(cfg),
         )
         marker.write_text(f"{offset!r}\n")
         LOG.info("peakfit(FF): wrote %s", target)

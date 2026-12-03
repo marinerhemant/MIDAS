@@ -270,6 +270,41 @@ def correct_frame(
     return out
 
 
+def correct_sigma_frame(
+    sigma_raw: np.ndarray,
+    *,
+    NrPixels: int,
+    NrPixelsY: int,
+    NrPixelsZ: int,
+    transform_options: List[int],
+    flood: np.ndarray,
+    good_coords: np.ndarray,
+    bc: float,
+    mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Carry a raw-layout per-pixel 1-sigma map through :func:`correct_frame`.
+
+    Applies the same geometry (square padding, ImTransOpt, transpose) and the
+    same linear scaling (``/ flood * bc``) as the intensity correction; the
+    dark is a constant offset and does not change the variance. Masked and
+    non-``good_coords`` pixels get 0. Returns the corrected-frame VARIANCE
+    (sigma**2), (NrPixels, NrPixels) float64, in the analysis layout.
+    """
+    s = make_square_image(
+        np.abs(sigma_raw.astype(np.float64, copy=False)), NrPixels, NrPixelsY,
+        NrPixelsZ)
+    if mask is not None:
+        s = np.where(mask > 0, 0.0, s)
+    s = apply_image_transformations(
+        s, transform_options, NrPixelsY=NrPixelsY, NrPixelsZ=NrPixelsZ)
+    s = transpose_square(s)
+    out = np.zeros_like(s)
+    keep = good_coords > 0
+    if keep.any():
+        out[keep] = (s[keep] / flood[keep] * bc) ** 2
+    return out
+
+
 def apply_threshold(
     corrected: np.ndarray, good_coords: np.ndarray
 ) -> np.ndarray:
@@ -291,6 +326,7 @@ def apply_threshold(
 
 
 __all__ = [
+    "correct_sigma_frame",
     "apply_image_transformations",
     "apply_threshold",
     "correct_frame",

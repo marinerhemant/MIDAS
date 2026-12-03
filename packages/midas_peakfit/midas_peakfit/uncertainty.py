@@ -321,7 +321,221 @@ def export_lab_frame_sigma_file(
     )
 
 
+# ─── Input-sigma (per-pixel) covariance propagation ─────────────────────────
+#
+# Per-peak sidecar ``AllPeaks_PS_cov.bin`` layout (``N_COV_COLS`` doubles):
+#   0 sigma_R      [px]       1 sigma_Eta [deg]     2 rho(R, Eta)
+#   3 sigma_Imax   [counts]   4 sigma_IntegratedIntensity [counts]
+#   5 sigma_BG     [counts]   6 chi2_nu of the region under the input sigma
+#   7 detection margin: (raw IMax - threshold) / sigma at the max pixel
+#   8 cov mode: 0 = all 1+8P parameters free; 1 = peak shape (Mu and the four
+#     widths) held at the fitted values because the region has too few
+#     pixels to constrain it (n_pixels < N + COV_MIN_DOF); 2 = singular (NaN);
+#     3 = mc: a region too small for any fit covariance gets an empirical
+#     sigma from K noisy refits (noise drawn from the input sigma; same seed
+#     and bounds as the production fit); see ``fit.mc_cov_rows``
+N_COV_COLS = 9
+COV_MIN_DOF = 3
+COV_MODE_FULL, COV_MODE_SHAPE_FIXED, COV_MODE_SINGULAR, COV_MODE_MC = 0, 1, 2, 3
+
+
+def shape_fixed_free_mask(n_peaks: int) -> np.ndarray:
+    """Free-parameter mask with only bg and each peak's Imax, R, Eta free."""
+    m = np.zeros(1 + 8 * n_peaks, dtype=bool)
+    m[0] = True
+    for k in range(n_peaks):
+        m[1 + 8 * k: 4 + 8 * k] = True
+    return m
+
+
+def _model_jacobian_x(x, Rs, Etas, n_peaks):
+    """d model / d x (bounded space) for a batch: [B, M, N] (forward mode)."""
+    from torch.func import jacfwd, vmap
+
+    from midas_peakfit.model import forward_pseudo_voigt
+
+    def f(xb, rb, eb):
+        return forward_pseudo_voigt(xb[None], rb[None], eb[None], n_peaks)[0]
+
+    return vmap(jacfwd(f), in_dims=(0, 0, 0))(x, Rs, Etas)
+
+
+def _ii_jacobian_x(x, Rs, Etas, pixel_mask, n_peaks):
+    """d IntegratedIntensity / d x: [B, P, N]."""
+    from torch.func import jacfwd, vmap
+
+    from midas_peakfit.model import integrated_intensity
+
+    def f(xb, rb, eb, mb):
+        return integrated_intensity(xb[None], rb[None], eb[None], mb[None],
+                                    n_peaks)[0][0]
+
+    return vmap(jacfwd(f), in_dims=(0, 0, 0, 0))(x, Rs, Etas, pixel_mask)
+
+
+def _peak_minus_bg_jacobian(x, Rs, Etas, n_peaks):
+    """(peak_ik - bg) and its x-Jacobian: ([B, M, P], [B, M, P, N])."""
+    from torch.func import jacfwd, vmap
+
+    from midas_peakfit.model import split_params
+
+    def f(xb, rb, eb):
+        bg, Imax, R, Eta, Mu, sgR, slR, sgE, slE = split_params(xb, n_peaks)
+        dR2 = (rb.unsqueeze(-1) - R.unsqueeze(-2)) ** 2
+        dE2 = (eb.unsqueeze(-1) - Eta.unsqueeze(-2)) ** 2
+        eps = 1e-12
+        L = 1.0 / ((dR2 / (slR * slR + eps) + 1.0) * (dE2 / (slE * slE + eps) + 1.0))
+        G = torch.exp(-0.5 * (dR2 / (sgR * sgR + eps) + dE2 / (sgE * sgE + eps)))
+        return Imax * (Mu * L + (1.0 - Mu) * G) - bg
+
+    d = vmap(f)(x, Rs, Etas)
+    return d, vmap(jacfwd(f))(x, Rs, Etas)
+
+
+def input_sigma_covariance(
+    x: torch.Tensor,           # [B, N]  converged params (bounded x-space)
+    z: torch.Tensor,           # [B, M]  observed pixel values
+    Rs: torch.Tensor,          # [B, M]
+    Etas: torch.Tensor,        # [B, M]
+    pixel_mask: torch.Tensor,  # [B, M]  1 active / 0 padded
+    pixel_var: torch.Tensor,   # [B, M]  input variance per pixel (counts^2)
+    n_peaks: int,
+    *,
+    free_mask: torch.Tensor | None = None,  # [B, N] bool; None = all free
+    ridge: float = 1e-12,
+    ii_model: str = "smooth",
+):
+    """Propagate a per-pixel input variance to the fitted peak parameters.
+
+    The fit is ordinary (unweighted) least squares, so the linearised
+    estimator covariance under pixel noise ``Sigma = diag(pixel_var)`` is the
+    sandwich
+
+        Cov_x = (J^T J)^-1  J^T Sigma J  (J^T J)^-1,     J = d model / d x,
+
+    evaluated at the converged ``x``. Unlike :func:`compute_param_sigma` this
+    does NOT rescale by the residual variance: the result is the parameter
+    scatter the supplied input uncertainty alone would cause (when the input
+    sigma is uniform over a region, as for an absolute compressor bound, it
+    equals the weighted-LS covariance ``sigma^2 (J^T J)^-1``). Parameters held
+    at a bound are reported as if free (linear sensitivity).
+
+    ``free_mask`` holds selected parameters fixed (their rows/columns of the
+    covariance are 0): use it when a region has too few pixels to constrain
+    the full peak shape -- the fit is then underdetermined and the full
+    covariance is meaningless (measured on SZ3 data: regions with fewer than
+    1+8P pixels gave predicted sigma ~10x the observed shifts).
+
+    Returns ``(cov_x [B,N,N], sigma_ii [B,P], chi2_nu [B])`` where
+    ``sigma_ii`` is the delta-method 1-sigma of each peak's integrated
+    intensity and ``chi2_nu = sum(r^2/var) / (n_var - N)`` over pixels with
+    ``var > 0`` (how much of the actual residual the input sigma explains;
+    ~1 only if the input sigma is the dominant noise).
+    """
+    from midas_peakfit.model import forward_pseudo_voigt
+
+    B, N = x.shape
+    x = x.detach()
+    J = _model_jacobian_x(x, Rs, Etas, n_peaks) * pixel_mask.unsqueeze(-1)
+    if free_mask is not None:
+        fm = free_mask.to(dtype=J.dtype)
+        J = J * fm.unsqueeze(-2)
+    var = (pixel_var * pixel_mask).clamp(min=0.0)
+    Jt = J.transpose(-1, -2)
+    H = Jt @ J
+    eye = torch.eye(N, dtype=H.dtype, device=H.device)
+    if free_mask is not None:
+        # unit diagonal on fixed parameters keeps H invertible; their J
+        # columns are zero so they decouple and get zero covariance
+        H = H + torch.diag_embed(1.0 - fm)
+    diagH = torch.diagonal(H, dim1=-2, dim2=-1)
+    max_diag = diagH.amax(dim=-1).clamp(min=1e-300)
+    L, info = torch.linalg.cholesky_ex(H + (ridge * max_diag).view(-1, 1, 1) * eye)
+    Hinv = torch.cholesky_solve(eye.expand(B, -1, -1), L)
+    meat = Jt @ (var.unsqueeze(-1) * J)
+    cov = Hinv @ meat @ Hinv
+    if free_mask is not None:
+        cov = cov * (fm.unsqueeze(-1) * fm.unsqueeze(-2))
+    cov = 0.5 * (cov + cov.transpose(-1, -2))
+    bad = info != 0
+    if bad.any():
+        cov[bad] = float("nan")
+
+    G = _ii_jacobian_x(x, Rs, Etas, pixel_mask, n_peaks)        # [B, P, N]
+    if ii_model == "delta":
+        var_ii = torch.einsum("bpn,bnm,bpm->bp", G, cov, G)
+    else:
+        # MIDAS IntegratedIntensity adds bg on every pixel where
+        # peak_ik > bg: a step the plain delta method sees as zero-gradient.
+        # Smooth it with the pixel's own propagated spread s_ik
+        # (H -> Phi(d/s), d = peak_ik - bg): the coherent part enters the
+        # gradient; "+flip" adds the independent flip variance
+        # bg^2 * sum_i Phi(1 - Phi).
+        bg = x[:, 0]
+        d, D = _peak_minus_bg_jacobian(x, Rs, Etas, n_peaks)  # [B,M,P], [B,M,P,N]
+        s2 = torch.einsum("bmpn,bnk,bmpk->bmp", D, torch.nan_to_num(cov), D)
+        s = s2.clamp(min=1e-300).sqrt()
+        t = d / s
+        nrm = torch.distributions.Normal(torch.zeros((), dtype=x.dtype),
+                                         torch.ones((), dtype=x.dtype))
+        pdf = torch.exp(nrm.log_prob(t))
+        cdf = nrm.cdf(t)
+        m = pixel_mask.unsqueeze(-1)
+        Gs = G + torch.einsum("bmp,bmpn->bpn",
+                              m * bg.view(-1, 1, 1) * pdf / s, D)
+        var_ii = torch.einsum("bpn,bnm,bpm->bp", Gs, cov, Gs)
+        if ii_model == "smooth+flip":
+            var_ii = var_ii + (bg.view(-1, 1) ** 2) * (m * cdf * (1 - cdf)).sum(-2)
+    var_ii = var_ii.clamp(min=0.0)
+
+    with torch.no_grad():
+        r = (forward_pseudo_voigt(x, Rs, Etas, n_peaks) - z) * pixel_mask
+        has = (var > 0) & (pixel_mask > 0)
+        chi2 = torch.where(has, r * r / torch.where(has, var, torch.ones_like(var)),
+                           torch.zeros_like(r)).sum(-1)
+        n_free = float(N) if free_mask is None else free_mask.sum(-1).to(x.dtype)
+        dof = (has.sum(-1).to(x.dtype) - n_free).clamp(min=1.0)
+    return cov, var_ii.sqrt(), chi2 / dof
+
+
+def build_cov_rows(cov_b: np.ndarray, sigma_ii_b: np.ndarray, chi2_b: float,
+                   n_peaks: int, maxima_values: np.ndarray, threshold: float,
+                   peak_var: np.ndarray, mode: int = COV_MODE_FULL) -> np.ndarray:
+    """Format one region's covariance into ``(n_peaks, N_COV_COLS)`` rows."""
+    out = np.full((n_peaks, N_COV_COLS), np.nan, dtype=np.float64)
+    if not np.all(np.isfinite(cov_b)):
+        mode = COV_MODE_SINGULAR
+    d = np.sqrt(np.clip(np.diag(cov_b), 0.0, None))
+    for k in range(n_peaks):
+        b = 1 + 8 * k
+        iI, iR, iE = b, b + 1, b + 2
+        out[k, 0] = d[iR]
+        out[k, 1] = d[iE]
+        den = d[iR] * d[iE]
+        out[k, 2] = cov_b[iR, iE] / den if den > 0 else 0.0
+        out[k, 3] = d[iI]
+        out[k, 4] = sigma_ii_b[k]
+        out[k, 5] = d[0]
+        out[k, 6] = chi2_b
+        if not (d[iR] > 1e-6 and d[iE] > 1e-9):
+            # a vanishing centroid sigma means the centre is not identified
+            # (degenerate shape, e.g. width collapsed): report as singular
+            out[k, :6] = np.nan
+            out[k, 8] = COV_MODE_SINGULAR
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sd = np.sqrt(np.asarray(peak_var, dtype=np.float64))
+        out[:, 7] = np.where(sd > 0, (np.asarray(maxima_values) - threshold) / sd,
+                             np.inf)
+    out[:, 8] = np.where(np.isnan(out[:, 8]), float(mode), out[:, 8])
+    return out
+
+
 __all__ = [
+    "N_COV_COLS",
+    "COV_MIN_DOF",
+    "shape_fixed_free_mask",
+    "input_sigma_covariance",
+    "build_cov_rows",
     "compute_param_sigma",
     "compute_moment_sigma",
     "classify_peak_quality",

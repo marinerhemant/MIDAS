@@ -80,6 +80,21 @@ class SeededRegion:
     peak_M4_R: Optional[np.ndarray] = None
     peak_M4_Eta: Optional[np.ndarray] = None
 
+    # Optional per-pixel input variance (corrected-frame counts^2), aligned
+    # with ``z_values``; and the variance at each peak's maximum pixel.
+    # Populated by :func:`attach_pixel_variance` when the archive carries an
+    # input uncertainty (``exchange/sigma``); ``None`` otherwise.
+    var_values: Optional[np.ndarray] = None  # float64, shape (n_pixels,)
+    peak_var: Optional[np.ndarray] = None  # float64, shape (n_peaks,)
+
+
+def attach_pixel_variance(sr: "SeededRegion", var_img: Optional[np.ndarray]) -> None:
+    """Gather the corrected-frame variance image onto a seeded region."""
+    if var_img is None or sr is None:
+        return
+    sr.var_values = var_img[sr.pixels_y, sr.pixels_z].astype(np.float64)
+    sr.peak_var = var_img[sr.maxY, sr.maxZ].astype(np.float64)
+
 
 def _per_pixel_r_eta(
     region: Region,
@@ -490,5 +505,6 @@ def seed_region(
 
 __all__ = [
     "SATURATED_RETURN_CODE", "SaturatedRegion", "SeededRegion",
-    "find_regional_maxima", "saturated_region", "seed_region",
+    "attach_pixel_variance", "find_regional_maxima", "saturated_region",
+    "seed_region",
 ]

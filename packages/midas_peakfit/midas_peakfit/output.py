@@ -32,6 +32,7 @@ import numpy as np
 
 from midas_peakfit.fit import FitOutput, N_UNC_COLS, N_MOMENT_COLS
 from midas_peakfit.postfit import N_PEAK_COLS
+from midas_peakfit.uncertainty import N_COV_COLS
 
 
 @dataclass
@@ -44,6 +45,7 @@ class FrameAccumulator:
     rows: List[np.ndarray] = field(default_factory=list)  # each (nPk, 29)
     rows_unc: List[np.ndarray] = field(default_factory=list)  # each (nPk, 9) or None
     rows_moment: List[np.ndarray] = field(default_factory=list)  # each (nPk, 6) or None
+    rows_cov: List[np.ndarray] = field(default_factory=list)  # each (nPk, N_COV_COLS) or None
     pixel_y: List[np.ndarray] = field(default_factory=list)  # each (nPx,)
     pixel_z: List[np.ndarray] = field(default_factory=list)  # each (nPx,)
     n_px_per_peak: List[int] = field(default_factory=list)
@@ -57,6 +59,10 @@ class FrameAccumulator:
         return any(u is not None for u in self.rows_unc)
 
     @property
+    def has_cov(self) -> bool:
+        return any(c is not None for c in self.rows_cov)
+
+    @property
     def has_moment(self) -> bool:
         return any(m is not None for m in self.rows_moment)
 
@@ -66,6 +72,7 @@ class FrameAccumulator:
         self.rows.append(fo.rows)
         self.rows_unc.append(fo.rows_unc)
         self.rows_moment.append(fo.rows_moment)
+        self.rows_cov.append(fo.rows_cov)
         # Each peak in this region shares the same pixel set
         for _ in range(fo.rows.shape[0]):
             self.pixel_y.append(fo.pixel_y)
@@ -88,6 +95,15 @@ class FrameAccumulator:
             else:
                 chunks.append(u)
         return np.concatenate(chunks, axis=0)
+
+    def stacked_cov(self) -> np.ndarray:
+        """Stack ``rows_cov`` for all regions; missing rows become NaN."""
+        if not self.rows:
+            return np.zeros((0, N_COV_COLS), dtype=np.float64)
+        return np.concatenate(
+            [c if c is not None else
+             np.full((r.shape[0], N_COV_COLS), np.nan, dtype=np.float64)
+             for r, c in zip(self.rows, self.rows_cov)], axis=0)
 
     def stacked_moment(self) -> np.ndarray:
         """Stack ``rows_moment`` for all regions; missing rows become NaN."""
@@ -244,6 +260,30 @@ def write_consolidated_peak_files(
                         mom = acc.stacked_moment()
                         f.write(np.ascontiguousarray(mom, dtype=np.float64).tobytes())
         print(f"Wrote {moment_path} ({n_total_frames} frames, {N_MOMENT_COLS} moment-cols/peak)")
+    # ── AllPeaks_PS_cov.bin (input-sigma propagated covariance) ─────
+    # Written only when input-uncertainty propagation was requested and a
+    # per-pixel sigma was supplied. Same header layout as AllPeaks_PS.bin,
+    # ``N_COV_COLS`` doubles per peak; see ``uncertainty.N_COV_COLS`` for the
+    # column meaning. (The orchestrator removes any file an earlier run left
+    # in the same folder before writing, so it is never stale.)
+    cov_path = out_folder / "AllPeaks_PS_cov.bin"
+    if any(acc.has_cov for acc in accumulators):
+        hdr = 4 + n_total_frames * 4 + n_total_frames * 8
+        offs = np.zeros(n_total_frames, dtype=np.int64)
+        off = hdr
+        for f in range(n_total_frames):
+            offs[f] = off
+            off += int(n_peaks_arr[f]) * N_COV_COLS * 8
+        with open(cov_path, "wb") as f:
+            f.write(np.int32(n_total_frames).tobytes())
+            f.write(n_peaks_arr.tobytes())
+            f.write(offs.tobytes())
+            for v in range(n_total_frames):
+                i = abs_to_loc.get(v, -1)
+                if i >= 0 and accumulators[i].n_peaks > 0:
+                    f.write(np.ascontiguousarray(
+                        accumulators[i].stacked_cov(), dtype=np.float64).tobytes())
+        print(f"Wrote {cov_path} ({n_total_frames} frames, {N_COV_COLS} cov-cols/peak)")
     return ps_path, px_path
 
 

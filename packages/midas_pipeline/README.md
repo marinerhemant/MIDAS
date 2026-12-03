@@ -28,7 +28,10 @@ midas-pipeline reprocess rundir/
 midas-pipeline inspect rundir/LayerNr_1/
 midas-pipeline simulate --out simdir/ --params Parameters.txt
 midas-pipeline seed --params ... --output UniqueOrientations.csv
+midas-pipeline uq --params Parameters.txt --result rundir/ --zarr data.MIDAS.zip
 ```
+
+Per-grain uncertainty from a per-pixel input σ is opt-in: `midas-pipeline run --uq [--sigma-file ... | --sigma-dataset ... | --abs-error-bound ...]`, then `midas-pipeline uq` for `GrainsUQ.csv`. Without `--uq` the run is unchanged. See `manuals/FF_Uncertainty_Quantification.md`.
 
 When `--scan-mode` is omitted (default `auto`), the CLI sniffs the parameter file: `nScans > 1` or presence of `BeamSize` / scanning keys → `pf`, otherwise `ff`. For PF mode, `--n-scans`, `--scan-step`, `--beam-size`, and `--scan-pos-tol` default to values in the params file (CLI flags override).
 

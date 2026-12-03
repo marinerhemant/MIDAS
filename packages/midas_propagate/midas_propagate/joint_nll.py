@@ -105,6 +105,11 @@ class GrainHessianBlocks:
     n_spots_matched: int
     residual_at_map: torch.Tensor   # (n_matched * 3,) residual vector at MAP
     sigma_r_used: float             # noise scale used for Fisher denominator
+    # Optional extras for sandwich / heteroscedastic propagation (None on
+    # paths that do not compute them):
+    J_g: Optional[torch.Tensor] = None         # (n_matched*3, n_g), d r / d g (whitened)
+    sigma_flat: Optional[torch.Tensor] = None  # (n_matched*3,) sigma used per residual
+    obs_idx: Optional[torch.Tensor] = None     # (n_matched,) rows of observed_detector
 
 
 def _geometry_with_calibration(
@@ -243,6 +248,12 @@ def make_per_grain_residual(
         else:
             resid = (pred_match - obs_match) / sigma_match
         return resid.flatten()
+
+    # Expose the frozen association and the per-residual sigma for callers
+    # that need them (sandwich covariance); the (r_fn, n) signature is kept.
+    r_fn.obs_idx = obs_idx
+    r_fn.sigma_flat = (sigma_match.unsqueeze(0).expand(obs_idx.numel(), 3)
+                       if sigma_match.ndim == 1 else sigma_match).reshape(-1).clone()
 
     return r_fn, int(obs_idx.numel())
 
@@ -389,6 +400,9 @@ def per_grain_hessian_blocks(
         n_spots_matched=n_matched,
         residual_at_map=r_map.detach(),
         sigma_r_used=sigma_r_used,
+        J_g=J_g.detach(),
+        sigma_flat=getattr(r_fn, "sigma_flat", None),
+        obs_idx=getattr(r_fn, "obs_idx", None),
     )
 
 

@@ -75,6 +75,12 @@ python tests/test_pf_hedm.py -nCPUs 8 --backend torch
 | `--batch-size N` | 4096 | Cross-frame region batch threshold (advisory) |
 | `--validate-against PATH` | — | Compare to a C-produced `AllPeaks_PS.bin` |
 | `--deterministic` | off | Force deterministic algorithms (fp64 only) |
+| `--input-sigma {off,on,auto}` | `off` | Propagate a per-pixel input 1-σ to every fitted peak (`AllPeaks_PS_cov.bin`). `off` is the legacy routine; `on` errors if no σ is found; `auto` uses σ only when found. See [FF_Uncertainty_Quantification.md](FF_Uncertainty_Quantification.md) |
+| `--sigma-file PATH` | data file | σ map in a separate HDF5 or `.npy`/`.npz` file, shape of the frames |
+| `--sigma-dataset NAME` | `exchange/sigma` | Dataset (or `.npz` array) holding the σ map |
+| `--abs-error-bound EB` / `--sigma-const S` | — | One σ for every pixel (EB/√3, or S) |
+| `--input-sigma-mc K` | 16 | Monte Carlo refits per small peak for its σ |
+| `--input-sigma-mc-max-iter N` | 30 | Iteration cap for those refits |
 
 ## Output
 
@@ -84,6 +90,11 @@ Two binary files written to `{ResultFolder}/Temp/`:
   Layout matches `WriteConsolidatedPeakFiles` in
   `FF_HEDM/src/PeaksFittingConsolidatedIO.h`.
 - **`AllPeaks_PX.bin`** — pixel coordinates per peak.
+- **`AllPeaks_PS_cov.bin`** — only with `--input-sigma on|auto` and a σ source: per-peak
+  σR, ση, ρ, σImax, σIntegratedIntensity, σBG, χ²ν, detection margin, mode (same header
+  layout as `AllPeaks_PS.bin`). An old copy from an earlier run is removed otherwise.
+
+Rows within each frame are written in SpotID order.
 
 These are byte-compatible with the C tool: existing downstream MIDAS tools
 (indexer, refiner, MergeOverlappingPeaks, `UnpackConsolidatedPeaks.py`)

@@ -57,6 +57,7 @@ import torch
 from midas_peakfit.adam_fallback import adam_polish
 from midas_peakfit.fit import (
     FitOutput, _emit_seed_only_rows, _pixel_bucket, _build_unc_rows,
+    _build_moment_rows, input_cov_rows,
 )
 from midas_peakfit.lm import LMConfig, lm_solve
 from midas_peakfit.model import integrated_intensity
@@ -209,10 +210,11 @@ class RegionPool:
         """HOST bytes one queued entry holds while it waits to be flushed.
 
         ``SeededRegion`` keeps z_values/Rs/Etas (M each) plus x0/xl/xu (N each),
-        always float64 on the numpy side.
+        always float64 on the numpy side; plus var_values (M) when the archive
+        carries an input uncertainty (counted unconditionally -- small).
         """
         n_params = 1 + 8 * n_peaks
-        return (3 * m_pixels + 3 * n_params) * 8 + 512
+        return (4 * m_pixels + 3 * n_params) * 8 + 512
 
     def _capacity_for_bucket(self, n_peaks: int, m_pixels: int) -> int:
         """The batch quantum for this bucket: how many entries are solved in
@@ -564,6 +566,9 @@ class RegionPool:
                 rc[idx] = -1
 
         ii_t, npix_t = integrated_intensity(x_fit, Rs, Etas, pmask, n_peaks)
+        cov_rows = input_cov_rows(
+            [e.sr for e in entries], x_fit, z, Rs, Etas, pmask, n_peaks,
+            lm_config=self.lm_config)
         x_fit_np = x_fit.detach().cpu().numpy()
         c_fit_np = c_fit.detach().cpu().numpy()
         rc_np = rc.detach().cpu().numpy()
@@ -608,6 +613,8 @@ class RegionPool:
                     pixel_y=sr.pixels_y.astype(np.int16),
                     pixel_z=sr.pixels_z.astype(np.int16),
                     rows_unc=rows_unc,
+                    rows_moment=_build_moment_rows(sr),
+                    rows_cov=None if cov_rows is None else cov_rows[b],
                 )
             )
 

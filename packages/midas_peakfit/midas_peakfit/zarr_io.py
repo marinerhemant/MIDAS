@@ -114,6 +114,67 @@ def _string(group: zarr.hierarchy.Group, key: str) -> Optional[str]:
 
 
 # ─── Parameter parser ────────────────────────────────────────────────────────
+INPUT_SIGMA_MODES = ("off", "on", "auto")
+
+
+def attach_input_sigma(
+    p: ZarrParams,
+    data_file: str | Path,
+    mode: str = "off",
+    *,
+    sigma_file: Optional[str] = None,
+    sigma_dataset: Optional[str] = None,
+    sigma_const: Optional[float] = None,
+    abs_error_bound: Optional[float] = None,
+) -> None:
+    """Set ``p.hasSigma`` / ``p.sigmaSource`` for input-uncertainty propagation.
+
+    ``mode``:
+
+    * ``"off"`` (default): nothing is propagated, whatever the archive holds.
+      This is the legacy routine; outputs are those of a run without sigma.
+    * ``"on"``: propagate; it is an error if no sigma source is found.
+    * ``"auto"``: propagate if a source is found, otherwise run without.
+
+    Where the sigma comes from is decided by
+    :func:`midas_peakfit.sigma_source.resolve_sigma_source` (explicit scalar,
+    explicit file in zarr/HDF5/npy/npz/TIFF, the archive's ``exchange/sigma``,
+    or an ``abs_error_bound`` / ``sigma_const`` attribute on ``exchange/data``).
+    """
+    from midas_peakfit.sigma_source import resolve_sigma_source
+
+    if mode not in INPUT_SIGMA_MODES:
+        raise ValueError(f"input_sigma must be one of {INPUT_SIGMA_MODES}, got {mode!r}")
+    p.hasSigma, p.sigmaConst, p.sigmaModel, p.sigmaSource = False, 0.0, "", None
+    explicit = any(v is not None for v in (sigma_file, sigma_dataset, sigma_const,
+                                           abs_error_bound))
+    if mode == "off":
+        if explicit:
+            raise ValueError("a sigma source was given but input_sigma is 'off'; "
+                             "turn input-uncertainty propagation on to use it")
+        return
+    with open_zarr(data_file) as root:
+        data = root["exchange/data"]
+        src = resolve_sigma_source(
+            str(data_file), tuple(data.shape), dict(data.attrs),
+            lambda name: name in root,
+            sigma_file=sigma_file, sigma_dataset=sigma_dataset,
+            sigma_const=sigma_const, abs_error_bound=abs_error_bound)
+    if src is None:
+        if mode == "on":
+            raise ValueError(
+                f"input-uncertainty propagation is on but no sigma was found: "
+                f"{data_file} has no exchange/sigma and no abs_error_bound / "
+                f"sigma_const attribute on exchange/data. Give a sigma file "
+                f"(zarr, HDF5, npy, npz or TIFF), a dataset name, or a scalar "
+                f"(sigma_const / abs_error_bound).")
+        return
+    p.hasSigma = True
+    p.sigmaSource = src
+    p.sigmaConst = src.const if src.kind == "const" else 0.0
+    p.sigmaModel = src.model
+
+
 def parse_zarr_params(path: str | Path) -> ZarrParams:
     """Parse all ImageMetadata + AnalysisParams from a Zarr archive.
 
@@ -440,6 +501,25 @@ def read_frames(path: str | Path, start: int, end: int) -> np.ndarray:
         _read, f"Frames (zarr index) {start}..{end - 1} of {path}")
 
 
+def read_sigma_frame(path: str | Path, p: ZarrParams, frameNr: int,
+                     shape=None) -> Optional[np.ndarray]:
+    """Raw-layout 1-sigma frame for archive frame index ``frameNr`` (or ``None``)."""
+    src = getattr(p, "sigmaSource", None)
+    if not p.hasSigma or src is None:
+        return None
+    if shape is None:
+        shape = (p.NrPixelsZ, p.NrPixelsY)
+
+    def _read():
+        try:
+            return src.frame(frameNr, shape)
+        except Exception:
+            src.reopen()
+            raise
+
+    return read_with_retry(_read, f"Sigma frame (index {frameNr}) from {src.describe()}")
+
+
 def frame_omega(p: ZarrParams, frameNr: int) -> float:
     """Compute omega for an absolute frame index, honoring omegaCenter override."""
     if p.omegaCenter is not None and frameNr < p.omegaCenter.size:
@@ -469,6 +549,9 @@ __all__ = [
     "read_frames",
     "read_with_retry",
     "FrameReadError",
+    "read_sigma_frame",
+    "attach_input_sigma",
+    "INPUT_SIGMA_MODES",
     "frame_omega",
     "apply_omega_offset",
     "canonical_pixel_type",

@@ -33,14 +33,16 @@ from midas_peakfit.panels import generate_panels, load_panel_shifts
 from midas_peakfit.params import ZarrParams, resolve_do_peak_fit, resolve_result_folder
 from midas_peakfit.pool import RegionPool
 from midas_peakfit.preprocess import (
-    apply_threshold, correct_frame, mask_touch_map, prepare_dark, prepare_flood, prepare_mask,
+    apply_threshold, correct_frame, correct_sigma_frame, mask_touch_map, prepare_dark,
+    prepare_flood, prepare_mask,
 )
 from midas_peakfit.postfit import (
     build_saturated_rows, off_sensor_mask, sensor_extent,
 )
-from midas_peakfit.seeds import saturated_region, seed_region
+from midas_peakfit.seeds import attach_pixel_variance, saturated_region, seed_region
 from midas_peakfit.zarr_io import (apply_omega_offset, frame_omega, load_corrections,
-                                   parse_zarr_params, read_frame)
+                                   parse_zarr_params, read_frame, read_sigma_frame,
+                                   attach_input_sigma)
 
 
 _CUDA_INIT_LOCK = threading.Lock()
@@ -229,12 +231,31 @@ def run(
     compute_moments: bool = False,
     progress_cb=None,
     omega_offset_deg: float = 0.0,
+    input_sigma: str = "off",
+    sigma_file: str | None = None,
+    sigma_dataset: str | None = None,
+    sigma_const: float | None = None,
+    abs_error_bound: float | None = None,
+    input_sigma_mc: int = 16,
+    input_sigma_mc_start: str = "seed",
+    input_sigma_mc_max_iter: int = 30,
 ) -> dict:
     """Run the full pipeline for ``[block_nr, n_blocks)`` slice of ``data_file``.
 
     ``omega_offset_deg``: this detector's omega record runs that far ahead of
     the true omega (true = recorded - offset); every spot's omega is shifted
     by ``-omega_offset_deg``. The zip is not modified.
+
+    ``input_sigma``: per-pixel input-uncertainty propagation. ``"off"``
+    (default) is the legacy routine: nothing extra is computed or written,
+    whatever the archive holds. ``"on"`` propagates the sigma to every fitted
+    peak and writes ``AllPeaks_PS_cov.bin`` (error if no sigma is found);
+    ``"auto"`` does so only when a sigma is found. ``sigma_file`` /
+    ``sigma_dataset`` / ``sigma_const`` / ``abs_error_bound`` choose where the
+    sigma comes from (see ``sigma_source``); by default the archive's
+    ``exchange/sigma``, then an ``abs_error_bound`` / ``sigma_const``
+    attribute. Fitted peak values are identical either way.
+    ``input_sigma_mc``: noisy refits per small region (0 = analytic only).
 
     Returns a dict with summary stats.
     """
@@ -245,6 +266,12 @@ def run(
     apply_omega_offset(p, omega_offset_deg)
     p.ResultFolder = resolve_result_folder(result_folder_cli, p.ResultFolder)
     p.doPeakFit = resolve_do_peak_fit(fit_peaks_cli, p.doPeakFit)
+    attach_input_sigma(p, data_file, input_sigma, sigma_file=sigma_file,
+                       sigma_dataset=sigma_dataset, sigma_const=sigma_const,
+                       abs_error_bound=abs_error_bound)
+    if p.hasSigma:
+        print(f"[orch] input uncertainty: {p.sigmaSource.describe()}; "
+              f"writing AllPeaks_PS_cov.bin")
 
     print(p.dump())
 
@@ -352,10 +379,16 @@ def run(
     _max_iter = int(os.environ.get("MIDAS_PEAKFIT_MAX_ITER", "100"))
     if torch_dtype == torch.float32:
         lm_config = LMConfig(max_iter=_max_iter, ftol_rel=1e-4, xtol_rel=1e-4,
-                             compute_uncertainty=compute_uncertainty)
+                             compute_uncertainty=compute_uncertainty,
+                             sigma_mc_k=int(input_sigma_mc),
+                             sigma_mc_start=input_sigma_mc_start,
+                             sigma_mc_max_iter=int(input_sigma_mc_max_iter))
     else:
         lm_config = LMConfig(max_iter=_max_iter, ftol_rel=1e-5, xtol_rel=1e-5,
-                             compute_uncertainty=compute_uncertainty)
+                             compute_uncertainty=compute_uncertainty,
+                             sigma_mc_k=int(input_sigma_mc),
+                             sigma_mc_start=input_sigma_mc_start,
+                             sigma_mc_max_iter=int(input_sigma_mc_max_iter))
     if _max_iter != 100:
         print(f"[orch] LM max_iter={_max_iter} (default 100)")
 
@@ -407,6 +440,14 @@ def run(
             bg_bins=bg_bins,
             mask=mask,
         )
+        var_img = None
+        if p.hasSigma:
+            var_img = correct_sigma_frame(
+                read_sigma_frame(data_file, p, frame_nr + p.skipFrame, raw.shape),
+                NrPixels=p.NrPixels, NrPixelsY=p.NrPixelsY, NrPixelsZ=p.NrPixelsZ,
+                transform_options=p.TransOpt, flood=flood,
+                good_coords=good_coords, bc=p.bc, mask=mask,
+            )
         img_corr = apply_threshold(corrected, good_coords)
         regions_all = find_regions(img_corr, good_coords)
         regions = filter_regions_by_size(regions_all, p.minNrPx, p.maxNrPx)
@@ -430,6 +471,7 @@ def run(
                 compute_moments=compute_moments,
             )
             if sr is not None:
+                attach_pixel_variance(sr, var_img)
                 seeded_list.append(sr)
             else:
                 # mask_touch, not mask: masked pixels are zeroed before the
@@ -634,7 +676,15 @@ def run(
     accumulators: List[FrameAccumulator] = []
     for f_local in range(n_frames_total):
         acc = FrameAccumulator()
-        for fo in pool.frame_outputs.get(f_local, []):
+        # Canonical order: by SpotID (assigned deterministically when the
+        # region was queued). The pool appends in bucket-FLUSH order, which
+        # depends on consumer timing -- so without this sort the row order
+        # (not the values) of AllPeaks_PS/PX could change from run to run
+        # whenever the solve cost changed (observed: input-sigma MC settings
+        # permuted 457 rows in 22 of 1440 frames). Downstream merge re-sorts,
+        # so Result/InputAll/Grains were unaffected either way.
+        for fo in sorted(pool.frame_outputs.get(f_local, []),
+                         key=lambda o: (o.rows[0, 0] if o.rows.shape[0] else np.inf)):
             acc.add(fo)
         accumulators.append(acc)
         if f_local < 5 or f_local % 100 == 0:
@@ -713,6 +763,15 @@ def run(
     # ── 5. Write consolidated outputs ─────────────────────────────────
     out_temp = Path(p.ResultFolder) / "Temp"
     print("Writing consolidated peak files...")
+    # A cov file from an earlier run into this folder (e.g. one with input
+    # sigma, this one without) would otherwise sit next to these peaks and be
+    # picked up downstream; it is rewritten below only if this run made one.
+    stale_cov = Path(out_temp) / "AllPeaks_PS_cov.bin"
+    if stale_cov.exists():
+        stale_cov.unlink()
+        if not p.hasSigma:
+            print(f"[orch] removed {stale_cov} left by an earlier run "
+                  f"(this run propagates no input sigma)")
     ps_path, px_path = write_consolidated_peak_files(
         accumulators,
         n_total_frames=p.nFrames,

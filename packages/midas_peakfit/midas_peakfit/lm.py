@@ -98,6 +98,23 @@ class LMConfig:
     # Off by default — enabling adds one extra forward+Jacobian + one
     # Cholesky solve per bucket (~5–10% overhead, payable only when needed).
     compute_uncertainty: bool = False
+    # Input-sigma propagation (AllPeaks_PS_cov.bin): number of noisy refits
+    # used for regions too small for the analytic covariance (see
+    # ``fit.mc_cov_rows``). 0 = analytic shape-fixed sigma only (faster,
+    # under-predicts IntegratedIntensity sigma ~1.4x on such regions).
+    # Measured (24 frames, SZ3 eb5/eb30): K=16 keeps the per-peak calibration
+    # of K=32 (robust z 0.97-1.02 vs 0.93-0.99) at ~half the MC cost.
+    sigma_mc_k: int = 16
+    # Start of the MC refits: "seed" = the production seed x0 (reproduces the
+    # estimator's path dependence on tiny regions); "fit" = the converged fit
+    # (warm start). Measured: warm start saves <10 % and under-samples the
+    # path dependence (z_R 1.16-1.23, more |z|>3) -- keep "seed".
+    sigma_mc_start: str = "seed"
+    # LM iteration cap for the MC refits (0 = same as the production fit).
+    # ~12 % of refits of degenerate tiny regions never meet the convergence
+    # test; capping at 30 (then the Adam fallback, as in production) saves
+    # ~15 % with unchanged calibration; 15 starts to bias z_R.
+    sigma_mc_max_iter: int = 30
 
 
 # Cache compiled residual+Jacobian functions per (n_peaks, dtype, device).

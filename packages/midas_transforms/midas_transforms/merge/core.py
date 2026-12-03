@@ -1031,6 +1031,14 @@ def merge_overlapping_peaks(
         _write_merge_map_csv(out_dir / "MergeMap.csv", merge_map)
         if sat_out is not None:
             _write_result_csv_c_format(out_dir / "SaturatedSpots.csv", sat_out)
+        if allpeaks_ps_bin is not None:
+            # Input-uncertainty propagation: only when peakfit wrote the
+            # per-peak AllPeaks_PS_cov.bin sidecar (archive carried sigma).
+            from .uncertainty import write_merged_sigmas_if_available
+            sig_path = write_merged_sigmas_if_available(
+                Path(allpeaks_ps_bin).parent, out_dir)
+            if sig_path is not None:
+                print(f"[merge] input-sigma propagated to merged spots: {sig_path}")
 
     dev = resolve_device(device)
     dt = resolve_dtype(dev, dtype)

@@ -6,6 +6,7 @@
 > [!NOTE]
 > For **scanning/Point-Focus** FF-HEDM, see [PF_Analysis.md](PF_Analysis.md).
 > For **dual-dataset** FF-HEDM, see [FF_Dual_Datasets.md](FF_Dual_Datasets.md).
+> For **per-grain uncertainties** from a per-pixel input σ (`--uq`), see [FF_Uncertainty_Quantification.md](FF_Uncertainty_Quantification.md).
 
 ---
 
@@ -810,6 +811,7 @@ See [GPU_Acceleration.md](GPU_Acceleration.md) for full GPU documentation.
 - [PF_Analysis.md](PF_Analysis.md) — Scanning/Point-Focus FF-HEDM analysis
 - [FF_Calibration.md](FF_Calibration.md) — Geometry calibration from calibrant rings
 - [FF_Dual_Datasets.md](FF_Dual_Datasets.md) — Dual-dataset combined analysis
+- [FF_Uncertainty_Quantification.md](FF_Uncertainty_Quantification.md) — Per-grain uncertainty from a per-pixel input σ (`--uq`)
 - [FF_Interactive_Plotting.md](FF_Interactive_Plotting.md) — Visualizing FF-HEDM results
 - [Forward_Simulation.md](Forward_Simulation.md) — Forward simulation for validation
 - [README.md](README.md) — High-level MIDAS overview and manual index

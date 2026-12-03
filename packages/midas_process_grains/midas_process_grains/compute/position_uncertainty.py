@@ -99,6 +99,16 @@ class PerGrainParameterSigmaResult:
     residual_rms_px: np.ndarray
     ok: np.ndarray
     cov: Optional[np.ndarray] = None   # (N, 12, 12) when return_cov=True
+    #: Per-spot input-sigma mode (``sigma_obs_per_spot`` given): the
+    #: sandwich covariance of a PRODUCTION-LIKE estimator (weights from the
+    #: grain's own robust residual scale per coordinate, not from the input
+    #: sigma; see ``_sandwich_resid_weighted``) under the supplied per-spot sigma. ``sigma``/``cov`` above are then the
+    #: Fisher (optimal-weight) values with omega floored at
+    #: ``omega_sigma_floor_frames``. NaN where not computed.
+    sigma12_sandwich: Optional[np.ndarray] = None   # (N, 12)
+    cov_sandwich: Optional[np.ndarray] = None       # (N, 12, 12) when return_cov
+    n_spots_no_sigma: Optional[np.ndarray] = None   # (N,) spots dropped (sigma NaN)
+    sigma_source: str = "scalar"
     #: {exception -> count} for grains that failed. NEVER leave this out of a
     #: report: a stage that produced nothing must say why, or "no result" reads
     #: as "the data could not support one".
@@ -181,6 +191,11 @@ class PerGrainParameterSigmaResult:
             for k in range(3):
                 out[f"sigma_{self.PARAM_NAMES[9+k]}_emp_um"] = emp[:, k]
             out["sigma_pos_3d_emp_um"] = np.sqrt(np.nansum(emp ** 2, axis=1))
+        if self.sigma12_sandwich is not None:
+            for k in range(12):
+                unit = "_rad" if k < 3 else ("_um" if k >= 9 else "")
+                out[f"sigma_{self.PARAM_NAMES[k]}{unit}_sandwich"] = self.sigma12_sandwich[:, k]
+            out["n_spots_no_sigma"] = self.n_spots_no_sigma
         out["n_spots_matched"] = self.n_spots_matched
         out["ok"] = self.ok
         return out
@@ -201,6 +216,8 @@ def compute_per_grain_parameter_sigma(
     calibration_map: Optional[np.ndarray] = None,    # (n_c,) MAP values
     sigma_obs_px: float = 1.0,
     sigma_obs_frames: Optional[float] = None,
+    sigma_obs_per_spot: Optional[pd.DataFrame] = None,
+    omega_sigma_floor_frames: float = 1.0 / np.sqrt(12.0),
     max_match_dist_px: float = 10.0,
     omega_start_deg: float = -180.0,
     omega_step_deg: float = 0.25,
@@ -348,13 +365,21 @@ def compute_per_grain_parameter_sigma(
     s_ome = float(sigma_obs_px if sigma_obs_frames is None else sigma_obs_frames)
     sigma_obs = torch.tensor([float(sigma_obs_px), float(sigma_obs_px), s_ome],
                              dtype=torch.float64)
-    if float(sigma_obs_px) == 1.0:
+    per_spot = sigma_obs_per_spot is not None
+    if per_spot:
+        need_cols = {"sy_px", "sz_px", "s_frames"}
+        if not need_cols.issubset(sigma_obs_per_spot.columns):
+            raise ValueError(f"sigma_obs_per_spot needs columns {sorted(need_cols)}")
+        log("  per-grain sigma: PER-SPOT input sigma (propagated from the pixels); "
+            f"Fisher uses omega floored at {omega_sigma_floor_frames:.3g} frames, "
+            "the sandwich uses the raw per-spot sigma")
+    elif float(sigma_obs_px) == 1.0:
         log("  per-grain sigma: ** sigma_obs_px is at its PLACEHOLDER default of "
             "1.0 px. Every sigma below scales linearly with it and none of them "
             "carry information from your data. Measure it "
             "(midas-grain-qa --stage calibration) and pass it. On 1-ID the true "
             "value was 0.35 px, so this default inflated the bars ~2.9x. **")
-    if sigma_obs_frames is None:
+    if sigma_obs_frames is None and not per_spot:
         log("  per-grain sigma: sigma_obs_frames not given; using the pixel "
             "value for the omega channel. A frame is not a pixel — check it.")
     latc_arr = np.asarray(latc, dtype=np.float64)
@@ -367,6 +392,10 @@ def compute_per_grain_parameter_sigma(
     sig12 = np.full((N, 12), np.nan, dtype=np.float64)
     sig_eps = np.full(N, np.nan, dtype=np.float64)
     cov_all = np.full((N, 12, 12), np.nan, dtype=np.float64) if return_cov else None
+    sig12_s = np.full((N, 12), np.nan, dtype=np.float64) if per_spot else None
+    cov_s_all = (np.full((N, 12, 12), np.nan, dtype=np.float64)
+                 if (per_spot and return_cov) else None)
+    n_nosig = np.zeros(N, dtype=np.int32) if per_spot else None
     n_match = np.zeros(N, dtype=np.int32)
     resid_rms = np.full(N, np.nan, dtype=np.float64)
     ok_arr = np.zeros(N, dtype=bool)
@@ -425,6 +454,18 @@ def compute_per_grain_parameter_sigma(
             return None
         if len(ia_g) < 4:
             return None
+        sig_raw = None
+        n_drop = 0
+        if per_spot:
+            sg = sigma_obs_per_spot.reindex(ia_g.index)[["sy_px", "sz_px", "s_frames"]]
+            sg_np = sg.to_numpy(np.float64)
+            good = (np.all(np.isfinite(sg_np), axis=1) & (sg_np[:, 0] > 0)
+                    & (sg_np[:, 1] > 0) & (sg_np[:, 2] >= 0))
+            n_drop = int((~good).sum())
+            ia_g = ia_g[good]
+            sig_raw = sg_np[good]
+            if len(ia_g) < 4:
+                return None
         y_pix = y_BC - ia_g["YLab"].to_numpy(np.float64) / px
         z_pix = z_BC + ia_g["ZLab"].to_numpy(np.float64) / px
         frame = (ia_g["Omega"].to_numpy(np.float64) - omega_start_deg) / omega_step_deg
@@ -443,7 +484,11 @@ def compute_per_grain_parameter_sigma(
                 base_geometry=geometry, scan_config=None,
                 calibration_names=list(calibration_names),
                 calibration_map=calibration_map,
-                sigma_obs_detector=sigma_obs,
+                sigma_obs_detector=(sigma_obs if sig_raw is None else
+                                    torch.from_numpy(np.column_stack([
+                                        sig_raw[:, 0], sig_raw[:, 1],
+                                        np.maximum(sig_raw[:, 2],
+                                                   omega_sigma_floor_frames)]))),
                 method=method,
                 max_match_dist=max_match_dist_px,
             )
@@ -506,10 +551,14 @@ def compute_per_grain_parameter_sigma(
         _r = _r[np.isfinite(_r)]
         _scale = (1.4826 * float(np.median(np.abs(_r - np.median(_r))))
                   if _r.size >= 4 else float("nan"))
+        sig_s = S_s = None
+        if sig_raw is not None and res.J_g is not None and res.obs_idx is not None:
+            sig_s, S_s = _sandwich_resid_weighted(res, sig_raw)
         return (i, sig, float(np.sqrt(max(var_eps, 0.0))),
                 int(res.n_spots_matched),
                 float(torch.sqrt((res.residual_at_map ** 2).mean()).item()),
-                S if return_cov else None, _scale)
+                S if return_cov else None, _scale, sig_s,
+                S_s if return_cov else None, n_drop)
 
     log(f"  per-grain σ: {N:,} grains, "
         + (f"{_njobs} forked processes" if _use_fork else "serial"))
@@ -537,7 +586,13 @@ def compute_per_grain_parameter_sigma(
             if r is None:
                 n_fail += 1
             else:
-                i, sig, se, nm, rr, S, rs = r
+                i, sig, se, nm, rr, S, rs, sig_s, S_s, nd = r
+                if per_spot:
+                    n_nosig[i] = nd
+                    if sig_s is not None:
+                        sig12_s[i] = sig_s
+                        if cov_s_all is not None and S_s is not None:
+                            cov_s_all[i] = S_s
                 sig12[i] = sig; sig_eps[i] = se
                 if return_cov and S is not None:
                     cov_all[i] = S
@@ -566,7 +621,52 @@ def compute_per_grain_parameter_sigma(
         resid_scale=resid_scale,
         spot_source=("spotmatrix(refined)" if spot_ids_per_grain is not None
                      else "processkey(seed)"),
+        sigma12_sandwich=sig12_s, cov_sandwich=cov_s_all,
+        n_spots_no_sigma=n_nosig,
+        sigma_source="per_spot" if per_spot else "scalar",
     )
+
+
+def _sandwich_resid_weighted(res, sig_raw: np.ndarray, *, floor=(0.05, 0.05, 0.02)):
+    """Sandwich covariance of a production-like grain estimator.
+
+    The production refiner does not know the per-spot input sigma: its fit is
+    governed by the grain's own misfit, which is dominated by model error
+    (intragranular strain, distortion residuals), not by the input noise. The
+    estimator modelled here weights each coordinate type (y px, z px, omega
+    frames) by the inverse of that grain's ROBUST residual variance,
+    W = diag(1/s_y^2, 1/s_z^2, 1/s_ome^2) (MAD, floored), and the sandwich gives
+    the parameter scatter the supplied per-spot input covariance Sigma causes:
+
+        Cov = (J^T W J)^-1  J^T W Sigma W J  (J^T W J)^-1.
+
+    Omega must carry weight: (y, z) alone leave the rotation about the spin
+    axis unconstrained (it only shifts omega) -- which is why FitUnified fits
+    orientation in a separate eta+omega stage. An omega input sigma of 0
+    (single-frame spots) is fine here. Returns (sigma12, cov12) or (None, None).
+    """
+    J_w = res.J_g.cpu().numpy()
+    s_used = res.sigma_flat.cpu().numpy()
+    obs = res.obs_idx.cpu().numpy()
+    J = J_w * s_used[:, None]                                   # unwhitened
+    r = (res.residual_at_map.cpu().numpy() * s_used).reshape(-1, 3)
+    mad = 1.4826 * np.median(np.abs(r - np.median(r, axis=0)), axis=0)
+    scale = np.maximum(mad, np.asarray(floor))
+    w = np.broadcast_to(1.0 / scale ** 2, r.shape).reshape(-1)
+    var = (sig_raw[obs] ** 2).reshape(-1)
+    JW = J * w[:, None]
+    A = J.T @ JW
+    B = JW.T @ (JW * var[:, None])
+    try:
+        ev = np.linalg.eigvalsh(0.5 * (A + A.T))
+        if ev.min() <= 0 or ev.max() / ev.min() > 1e14:
+            return None, None
+        Ai = np.linalg.inv(A)
+    except np.linalg.LinAlgError:
+        return None, None
+    C = Ai @ B @ Ai
+    C = 0.5 * (C + C.T)
+    return np.sqrt(np.clip(np.diag(C), 0, None)), C
 
 
 def compute_per_grain_position_sigma(**kw) -> PerGrainSigmaResult:

@@ -13,6 +13,7 @@
 | [FF_Calibration.md](FF_Calibration.md) | FF-HEDM geometry calibration | Setting up a new experiment; determining detector parameters |
 | [FF_Grain_Geometry_tx.md](FF_Grain_Geometry_tx.md) | Grain-based `tx` refinement | Second calibration pass: recovering the in-plane detector rotation a powder standard cannot see |
 | [FF_Analysis.md](FF_Analysis.md) | FF-HEDM grain indexing and fitting | Extracting grain orientations, positions, and strain tensors |
+| [FF_Uncertainty_Quantification.md](FF_Uncertainty_Quantification.md) | FF-HEDM with input uncertainty (`--uq`) | Per-grain error bars when pixels carry a known σ (lossy-compression error bound, denoiser posterior) |
 | [FF_Match_Stack_Reconstructions.md](FF_Match_Stack_Reconstructions.md) | Grain matching and layer stitching | Tracking grains across load states; combining multi-layer scans |
 | [FF_Radial_Integration.md](FF_Radial_Integration.md) | Radial integration / caking | Converting 2D detector images to 1D intensity vs. 2θ profiles |
 | [FF_Interactive_Plotting.md](FF_Interactive_Plotting.md) | Interactive FF-HEDM visualization | Exploring grains, spots, and raw data interactively in a browser |
@@ -42,7 +43,7 @@ For a first-time user performing a combined FF + NF experiment:
 1. **Calibrate** the FF-HEDM detector using a powder calibrant (CeO₂ or LaB₆) → [FF_Calibration.md](FF_Calibration.md)
 2. **Integrate / cake** the powder data (if WAXS analysis is needed) → [FF_Radial_Integration.md](FF_Radial_Integration.md)
 3. **(Optional)** Import caked data into GSAS-II for Rietveld refinement → [GSAS-II_Integration.md](GSAS-II_Integration.md)
-4. **Run FF-HEDM** analysis on the specimen → [FF_Analysis.md](FF_Analysis.md)
+4. **Run FF-HEDM** analysis on the specimen → [FF_Analysis.md](FF_Analysis.md) (with per-grain uncertainties → [FF_Uncertainty_Quantification.md](FF_Uncertainty_Quantification.md))
 5. **Refine `tx` from the grains and re-reconstruct** — the powder calibration in step 1 could not determine it → [FF_Grain_Geometry_tx.md](FF_Grain_Geometry_tx.md)
 6. **Visualize** FF results interactively → [FF_Interactive_Plotting.md](FF_Interactive_Plotting.md)
 7. **Calibrate** the NF-HEDM detectors → [NF_Calibration.md](NF_Calibration.md)
