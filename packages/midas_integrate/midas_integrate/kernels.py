@@ -168,6 +168,75 @@ def _build_floor_csr(
     return _scipy_csr_to_torch(sp, device=device, dtype=dtype)
 
 
+def _bilinear_csr_integer_samples(
+    *, bin_index, iy, iz, fy, fz, frac, n_bins, n_pixels_y, n_pixels_z,
+):
+    """Exact shortcut for the bilinear CSR when every sample is a pixel centre.
+
+    A map built at SubPixelLevel 1 (the calibration E-step's case) stores each
+    entry at its integer pixel coordinate, so ``fy == fz == 0``. After the
+    boundary clamp of ``_build_bilinear_csr`` exactly one of the four corner
+    weights is then ``1.0 * 1.0 * frac == frac`` -- at column
+    ``clip(iz, 0, NZ-1) * NY + clip(iy, 0, NY-1)`` -- and the other three are
+    signed zeros. Adding a signed zero to a nonzero value returns that value,
+    and a sum of two values does not depend on order, so the canonical CSR
+    scipy produces (duplicates summed, explicit zeros dropped, columns sorted)
+    is known without the four-corner COO -> CSR assembly:
+
+    * one entry ``frac`` per (bin, column) with a single nonzero contribution;
+    * ``a + b`` where exactly two nonzero contributions share a (bin, column);
+    * nothing where the sum is zero.
+
+    Returns ``(indptr, indices, values)`` (int64, int64, float64), or None
+    when the shortcut is not provably identical (fractional samples,
+    non-finite weights, a degenerate detector, three or more contributions
+    to one cell, or an index range that would overflow), in which case the
+    caller builds the CSR the general way.
+    """
+    n_e = bin_index.shape[0]
+    n_pixels = n_pixels_y * n_pixels_z
+    if n_e == 0 or n_pixels_y < 2 or n_pixels_z < 2:
+        return None
+    if n_bins <= 0 or n_bins * n_pixels >= (1 << 62):
+        return None
+    if np.any(fy != 0.0) or np.any(fz != 0.0) or not np.isfinite(frac).all():
+        return None
+    b = bin_index.astype(np.int64, copy=False)
+    if b.min() < 0 or b.max() >= n_bins:
+        return None
+    col = (np.clip(iz, 0, n_pixels_z - 1) * n_pixels_y
+           + np.clip(iy, 0, n_pixels_y - 1))
+    keep = frac != 0.0
+    if not keep.all():
+        b = b[keep]
+        col = col[keep]
+        vals = frac[keep]
+    else:
+        vals = frac
+    key = b * n_pixels + col
+    if key.size > 1 and not bool(np.all(key[1:] > key[:-1])):
+        order = np.argsort(key, kind="stable")
+        key = key[order]
+        vals = vals[order]
+        dup = key[1:] == key[:-1]                  # entry i+1 repeats entry i
+        if dup.any():
+            if (dup[1:] & dup[:-1]).any():         # a cell with >= 3 terms
+                return None
+            first = np.flatnonzero(dup)            # a pair starts here
+            vals = vals.copy()
+            vals[first] = vals[first] + vals[first + 1]
+            drop = np.zeros(key.size, dtype=bool)
+            drop[first + 1] = True
+            drop |= vals == 0.0                    # exact cancellation
+            key = key[~drop]
+            vals = vals[~drop]
+    b_sorted = key // n_pixels
+    indices = (key - b_sorted * n_pixels).astype(np.int64)
+    indptr = np.zeros(n_bins + 1, dtype=np.int64)
+    np.cumsum(np.bincount(b_sorted, minlength=n_bins), out=indptr[1:])
+    return indptr, indices, np.ascontiguousarray(vals, dtype=np.float64)
+
+
 def _build_bilinear_csr(
     *,
     bin_index: np.ndarray,        # (n_entries,) int64
@@ -190,6 +259,16 @@ def _build_bilinear_csr(
     iz = np.floor(sample_z).astype(np.int64)
     fy = sample_y - iy.astype(np.float64)
     fz = sample_z - iz.astype(np.float64)
+
+    fast = _bilinear_csr_integer_samples(
+        bin_index=bin_index, iy=iy, iz=iz, fy=fy, fz=fz, frac=frac,
+        n_bins=n_bins, n_pixels_y=n_pixels_y, n_pixels_z=n_pixels_z)
+    if fast is not None:
+        indptr, indices, values = fast
+        return torch.sparse_csr_tensor(
+            torch.from_numpy(indptr), torch.from_numpy(indices),
+            torch.from_numpy(values).to(dtype),
+            size=(n_bins, n_pixels_y * n_pixels_z)).to(device)
 
     # Boundary clamp — exact match to the C version
     over_y = iy >= (n_pixels_y - 1)
@@ -310,19 +389,17 @@ def build_csr(
 
     total = int(counts.sum())
 
-    # Bin-major gather (matches PrecomputeOffsets_kernel layout)
-    gather = np.empty(total, dtype=np.int64)
-    cur = 0
-    for b in range(pixmap.n_bins):
-        c = int(counts[b])
-        if c == 0:
-            continue
-        s = int(offsets[b])
-        gather[cur:cur + c] = np.arange(s, s + c, dtype=np.int64)
-        cur += c
-    assert cur == total
-
-    rec = pixmap.pxList[gather]
+    # Bin-major gather (matches PrecomputeOffsets_kernel layout):
+    # entry ``cum_before[b] + i`` of the gather is ``offsets[b] + i``.
+    cum_before = np.cumsum(counts) - counts
+    shift = offsets - cum_before
+    if total == 0 or not shift[counts > 0].any():
+        # offsets are contiguous (every map built by build_map): the gather is
+        # the identity, so slice instead of copying the whole record array.
+        rec = pixmap.pxList[:total]
+    else:
+        gather = np.repeat(shift, counts) + np.arange(total, dtype=np.int64)
+        rec = pixmap.pxList[gather]
     bin_index = np.repeat(np.arange(pixmap.n_bins, dtype=np.int64), counts)
     pixel_y = rec["y"].astype(np.float64)
     pixel_z = rec["z"].astype(np.float64)
@@ -344,7 +421,9 @@ def build_csr(
         frac = frac * scale
         area = area * scale
     area_per_bin = np.zeros(pixmap.n_bins, dtype=np.float64)
-    np.add.at(area_per_bin, bin_index, np.where(in_bounds, area, 0.0))
+    # bincount adds in index order from 0.0, exactly as np.add.at does.
+    area_per_bin = np.bincount(bin_index, weights=np.where(in_bounds, area, 0.0),
+                               minlength=pixmap.n_bins).astype(np.float64)
 
     # ── Build the three CSRs ────────────────────────────────────────────
     csr_floor = _build_floor_csr(

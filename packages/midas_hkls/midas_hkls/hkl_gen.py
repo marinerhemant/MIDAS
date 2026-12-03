@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite
+from math import isfinite, sqrt
 from typing import Iterable, List, Optional, Tuple
 
 import numpy as np
 
 from .lattice import Lattice
 from .space_group import SpaceGroup
+from .tables import STBF
 
 
 @dataclass
@@ -69,39 +70,129 @@ def generate_hkls(
 
     H, K, L = _bragg_hkl_max(lattice, d_min)
 
-    seen_asu: set[Tuple[int, int, int]] = set()
+    # Same result as the original triple Python loop, computed with array ops.
+    #
+    # Exactness argument (this function feeds every ring table, so it must not
+    # drift): (1) the d-spacing cut is decided in float64 by an array
+    # quadratic form, and only points within a 1e-9 relative band of a
+    # threshold -- vastly wider than the ~1e-15 difference from the scalar
+    # expression -- are re-decided with the ORIGINAL scalar code; (2) the
+    # absence test and the Laue representative are pure integer arithmetic;
+    # (3) the representative's d, 2theta and multiplicity are still computed by
+    # the original scalar methods, on the first-visited member in the original
+    # (h, k, l) raster order.  tests/test_hkl_gen_fastpath.py checks identity
+    # against the original loop.
+    Gstar = lattice.reciprocal_metric_tensor()
+
+    def _d_exact(h: int, k: int, l: int) -> float:
+        # Identical expression to Lattice.d_spacing (Gstar is the same value).
+        v = np.array([h, k, l], dtype=float)
+        inv_d2 = float(v @ Gstar @ v)
+        if inv_d2 <= 0:
+            return float("inf")
+        return 1.0 / sqrt(inv_d2)
+
+    def _passes_d(d: float) -> bool:
+        if not isfinite(d) or d < d_min:
+            return False
+        if d_max is not None and d > d_max:
+            return False
+        return True
+
+    ops = space_group.operations
+    # An operation with t == 0 can never make a reflection absent.
+    screw_ops = [op for op in ops if any(op.t)]
+    Rmax = max((abs(x) for op in ops for x in op.R), default=1)
+    B = 3 * Rmax * max(H, K, L) + 1
+    M = 2 * B + 1
+    G = np.asarray(Gstar, dtype=np.float64)
+    band = 1e-9
+
+    hs = np.arange(-H, H + 1, dtype=np.int64)
+    ks = np.arange(-K, K + 1, dtype=np.int64)
+    ls = np.arange(-L, L + 1, dtype=np.int64)
+    plane = (2 * K + 1) * (2 * L + 1)
+    slab = max(1, 2_000_000 // plane)
+
+    cand_hkl: list = []
+    cand_rep: list = []
+    for h0 in range(0, hs.size, slab):
+        hh = hs[h0:h0 + slab]
+        grid = np.stack(np.meshgrid(hh, ks, ls, indexing="ij"), axis=-1).reshape(-1, 3)
+        h_a, k_a, l_a = grid[:, 0], grid[:, 1], grid[:, 2]
+        inv_d2 = (G[0, 0] * h_a * h_a + G[1, 1] * k_a * k_a + G[2, 2] * l_a * l_a
+                  + 2.0 * (G[0, 1] * h_a * k_a + G[0, 2] * h_a * l_a
+                           + G[1, 2] * k_a * l_a))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            d_a = 1.0 / np.sqrt(inv_d2)
+        nonzero = (h_a != 0) | (k_a != 0) | (l_a != 0)
+        sure_in = (inv_d2 > 0) & (d_a >= d_min * (1.0 + band))
+        sure_out = (inv_d2 > 0) & (d_a < d_min * (1.0 - band))
+        if d_max is not None:
+            sure_in &= d_a <= d_max * (1.0 - band)
+            sure_out |= (inv_d2 > 0) & (d_a > d_max * (1.0 + band))
+        keep = sure_in & nonzero
+        unsure = np.flatnonzero(~sure_in & ~sure_out & nonzero)
+        if unsure.size:
+            for i in unsure:
+                if _passes_d(_d_exact(int(h_a[i]), int(k_a[i]), int(l_a[i]))):
+                    keep[i] = True
+        grid = grid[keep]
+        if grid.shape[0] == 0:
+            continue
+        h_a, k_a, l_a = grid[:, 0], grid[:, 1], grid[:, 2]
+
+        # Systematic absences (integer arithmetic, same rule as
+        # SpaceGroup.is_systematically_absent).
+        absent = np.zeros(grid.shape[0], dtype=bool)
+        for op in screw_ops:
+            R = op.R
+            same = ((R[0] * h_a + R[3] * k_a + R[6] * l_a == h_a)
+                    & (R[1] * h_a + R[4] * k_a + R[7] * l_a == k_a)
+                    & (R[2] * h_a + R[5] * k_a + R[8] * l_a == l_a))
+            phase = (h_a * op.t[0] + k_a * op.t[1] + l_a * op.t[2]) % STBF
+            absent |= same & (phase != 0)
+        grid = grid[~absent]
+        if grid.shape[0] == 0:
+            continue
+        h_a, k_a, l_a = grid[:, 0], grid[:, 1], grid[:, 2]
+
+        # Laue representative = lexicographic max over R^T hkl and its Friedel
+        # mate; the (h+B, k+B, l+B) base-M key is monotone in that ordering.
+        best = np.full(grid.shape[0], -1, dtype=np.int64)
+        for op in ops:
+            R = op.R
+            h2 = R[0] * h_a + R[3] * k_a + R[6] * l_a
+            k2 = R[1] * h_a + R[4] * k_a + R[7] * l_a
+            l2 = R[2] * h_a + R[5] * k_a + R[8] * l_a
+            np.maximum(best, ((h2 + B) * M + (k2 + B)) * M + (l2 + B), out=best)
+            np.maximum(best, ((B - h2) * M + (B - k2)) * M + (B - l2), out=best)
+        cand_hkl.append(grid)
+        cand_rep.append(best)
+
     out: List[Reflection] = []
-
-    for h in range(-H, H + 1):
-        for k in range(-K, K + 1):
-            for l in range(-L, L + 1):
-                if (h, k, l) == (0, 0, 0):
-                    continue
-                d = lattice.d_spacing(h, k, l)
-                if not isfinite(d) or d < d_min:
-                    continue
-                if d_max is not None and d > d_max:
-                    continue
-                if space_group.is_systematically_absent(h, k, l):
-                    continue
-
-                rep = space_group.asu_representative(h, k, l)
-                if rep in seen_asu:
-                    continue
-                seen_asu.add(rep)
-
-                mult = space_group.multiplicity(*rep)
-                tt = (
-                    lattice.two_theta_deg(*rep, wavelength_A) if wavelength_A else float("nan")
-                )
-                if (
-                    wavelength_A is not None
-                    and two_theta_max_deg is not None
-                    and isfinite(tt)
-                    and tt > two_theta_max_deg
-                ):
-                    continue
-                out.append(Reflection(rep[0], rep[1], rep[2], d, tt, mult))
+    if cand_hkl:
+        hkl_all = np.concatenate(cand_hkl, axis=0)
+        rep_all = np.concatenate(cand_rep, axis=0)
+        _, first = np.unique(rep_all, return_index=True)
+        first.sort()                      # original first-visit order
+        for i in first:
+            key = int(rep_all[i])
+            rep = (key // (M * M) - B, (key // M) % M - B, key % M - B)
+            h, k, l = (int(x) for x in hkl_all[i])
+            d = _d_exact(h, k, l)
+            mult = space_group.multiplicity(*rep)
+            tt = (
+                lattice.two_theta_deg(*rep, wavelength_A) if wavelength_A else float("nan")
+            )
+            if (
+                wavelength_A is not None
+                and two_theta_max_deg is not None
+                and isfinite(tt)
+                and tt > two_theta_max_deg
+            ):
+                continue
+            out.append(Reflection(rep[0], rep[1], rep[2], d, tt, mult))
 
     out.sort(key=lambda r: -r.d_spacing)
     for i, r in enumerate(out, 1):

@@ -194,6 +194,21 @@ def _detect_bad_pixels(img: np.ndarray,
 # Background subtract
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _median_filter(a: np.ndarray, size: int) -> np.ndarray:
+    """``ndimage.median_filter(a, size=size)``, via the exact fast path when it applies.
+
+    ``_median.median_filter_exact`` returns the same values as scipy (a median
+    is an order statistic, not arithmetic) in O(size) instead of O(size**2)
+    per pixel; it declines, and scipy runs, whenever identity is not certain.
+    """
+    from ._median import median_filter_exact
+    out = median_filter_exact(a, size)
+    if out is None:
+        from scipy import ndimage
+        out = ndimage.median_filter(a, size=size)
+    return out
+
+
 def _median_background(img: np.ndarray, *,
                         kernel_size: int = 101,
                         n_iters: int = 3,
@@ -239,10 +254,10 @@ def _median_background(img: np.ndarray, *,
                 small = np.asarray(dip_img).astype(np.float64)
             except Exception:
                 for _ in range(n_iters):
-                    small = ndimage.median_filter(small, size=k_down)
+                    small = _median_filter(small, k_down)
         else:
             for _ in range(n_iters):
-                small = ndimage.median_filter(small, size=k_down)
+                small = _median_filter(small, k_down)
         out = ndimage.zoom(small, (img.shape[0] / small.shape[0],
                                    img.shape[1] / small.shape[1]), order=1)
         if out.shape != img.shape:
@@ -259,7 +274,7 @@ def _median_background(img: np.ndarray, *,
             pass
     out = img.copy()
     for _ in range(n_iters):
-        out = ndimage.median_filter(out, size=kernel_size)
+        out = _median_filter(out, kernel_size)
     return out
 
 

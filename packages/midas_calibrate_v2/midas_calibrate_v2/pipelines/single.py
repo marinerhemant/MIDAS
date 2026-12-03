@@ -8,6 +8,9 @@ LM over the parameter spec).  v2's value over v1 here is:
 """
 from __future__ import annotations
 
+import copy
+import hashlib
+import pickle
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -24,6 +27,12 @@ from ..inference.lm import lm_minimise
 from ..loss.pseudo_strain import pseudo_strain_residual, pseudo_strain_residual_both
 from ..parameters.spec import CalibrationSpec
 from ._common import FittedDataset, run_estep_v1
+
+
+#: Reuse the E-step when ``autocalibrate`` revisits a geometry it already
+#: measured (see ``_estep`` in ``autocalibrate``).  Exists so the equivalence
+#: test can switch it off and compare against the un-memoised path.
+_MEMOIZE_ESTEP = True
 
 
 @dataclass
@@ -70,6 +79,15 @@ class CalibrationResult:
     post_residual_strain_trim_uE: Optional[float] = None
 
 
+def _array_digest(a: Optional[np.ndarray]):
+    """Content fingerprint of an E-step input array (None stays None)."""
+    if a is None:
+        return None
+    a = np.ascontiguousarray(a)
+    return (a.shape, a.dtype.str,
+            hashlib.blake2b(a.view(np.uint8).reshape(-1), digest_size=20).hexdigest())
+
+
 def _summary_of(rec):
     """(median, 5 %-trimmed mean) of one iterate, in microstrain."""
     return rec.median_strain_uE, rec.trim_strain_uE
@@ -91,6 +109,7 @@ def autocalibrate(
     residual_corr_outlier_pct: float = 90.0,
     residual_corr_path: Optional[str] = None,
     honest_strain: bool = True,
+    estep_cache: Optional[dict] = None,
 ) -> CalibrationResult:
     """Run alternating E↔M with the v2 spec.
 
@@ -112,6 +131,13 @@ def autocalibrate(
         reflect fit quality rather than the M-step objective.  Costs one extra
         E-step per iteration.  Set False to restore the old (optimistic)
         in-loop number; the results are not comparable across the two modes.
+    estep_cache : dict, optional
+        Share E-step results across calls. ``calibrate`` passes one dict to its
+        monolithic and per-panel stages, whose first E-step repeats the last
+        geometry the previous stage measured. Entries are keyed on every
+        E-step input, including a digest of the (transformed) image, dark and
+        mask, so a hit is a repeat of an identical computation. Default: a
+        cache local to this call.
     """
     v1_params.validate()
     # Resolve RhoD to µm (RhoD enters only as ρ = R_um / RhoD). Auto-detect
@@ -145,11 +171,45 @@ def autocalibrate(
     best_fits = None
     best_rec = None
 
+    # E-step memo, local to this call.  The E-step is a pure function of
+    # (v1_params, the ring-table switches on ``spec``, image/dark/mask, dtype,
+    # device) and image/dark/mask do not change inside this function.  The
+    # post-LM "honest" scoring E-step of iteration k therefore runs at EXACTLY
+    # the geometry the E-step of iteration k+1 starts from, and the final
+    # post-residual-map E-step runs at the adopted iterate -- which is the
+    # geometry one of the earlier E-steps already measured.  Keying on a
+    # byte-exact fingerprint of every input means a hit is an identical
+    # recomputation; any difference, however small, is a miss.
+    #
+    # A cache shared across calls (``estep_cache``) can also see different
+    # image/dark/mask arrays, so its keys add a digest of their contents.
+    _estep_memo: dict = {} if estep_cache is None else estep_cache
+    _data_key = (() if estep_cache is None else
+                 (_array_digest(image), _array_digest(dark), _array_digest(mask)))
+
+    def _estep(verbose_flag: bool = False) -> FittedDataset:
+        key = (
+            pickle.dumps(vars(v1_params), protocol=4),
+            tuple(getattr(spec, "rings_to_exclude", ()) or ()),
+            getattr(spec, "max_ring_number", 0),
+            str(dtype), str(device),
+        ) + _data_key
+        hit = _estep_memo.get(key) if _MEMOIZE_ESTEP else None
+        if hit is None:
+            hit = run_estep_v1(v1_params, image, dark=dark, mask=mask, spec=spec,
+                               dtype=dtype, device=device, verbose=verbose_flag)
+            _estep_memo[key] = hit
+        elif verbose_flag:
+            print("[v2] E-step: these inputs were already measured; reusing "
+                  "that result", flush=True)
+        # Callers attach ``panel_idx`` to what they get back; hand each one its
+        # own shell so that never leaks between uses (tensors are shared and
+        # never mutated in place).
+        return copy.copy(hit)
+
     for it in range(n_iter):
         # E-step (v1, proven).  Uses current v1_params geometry.
-        fits = run_estep_v1(v1_params, image, dark=dark, mask=mask, spec=spec,
-                             dtype=dtype, device=device,
-                             verbose=verbose and it == 0)
+        fits = _estep(verbose and it == 0)
         # Multi-panel detectors: tag each fitted point with its panel so the
         # M-step can refine per-panel rigid-body shifts.  The E-step has no
         # panel awareness, so we assign indices here from the panel mask.
@@ -229,8 +289,7 @@ def autocalibrate(
         # the iterate SELECTION is honest too.
         fits_scored = fits
         if honest_strain:
-            fits_scored = run_estep_v1(v1_params, image, dark=dark, mask=mask, spec=spec,
-                                        dtype=dtype, device=device)
+            fits_scored = _estep()
             if panel_layout is not None and fits_scored.panel_idx is None:
                 from ..forward.panels import panel_idx_for_points
                 fits_scored.panel_idx = panel_idx_for_points(
@@ -397,9 +456,7 @@ def autocalibrate(
                             print(f"[v2] saved residual map -> {residual_corr_path}",
                                   flush=True)
                     # Honest post-residual strain at MAP.
-                    fits_post = run_estep_v1(v1_params, image, dark=dark, mask=mask,
-                                              spec=spec,
-                                              dtype=dtype, device=device)
+                    fits_post = _estep()
                     if panel_layout is not None and fits_post.panel_idx is None:
                         from ..forward.panels import panel_idx_for_points
                         fits_post.panel_idx = panel_idx_for_points(

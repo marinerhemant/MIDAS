@@ -336,7 +336,11 @@ def run_estep_v1(
     # calibrate() -- therefore masks module gaps and dead pixels.
     from ..seed.mask import apply_sentinel_mask
     image, dark, mask, _ = apply_sentinel_mask(image, dark, mask)
-    cake, fits = run_estep(v1_params, image, rt, dark=dark, mask=mask)
+    # bins="windows": the cake is only used for fit extraction, which reads
+    # the R bins within Width/2 of each ring; mapping only those gives the
+    # same window cells for a fraction of the cost (see integrate_cake).
+    cake, fits = run_estep(v1_params, image, rt, dark=dark, mask=mask,
+                           bins="windows")
     if not fits:
         raise RuntimeError("E-step produced no fitted points")
 

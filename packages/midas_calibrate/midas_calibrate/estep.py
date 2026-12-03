@@ -182,6 +182,7 @@ def integrate_cake(
     *, dark: Optional[np.ndarray] = None,
     cake_mode: str = "auto",
     mask: Optional[np.ndarray] = None,
+    bins: str = "all",
 ) -> CakeProfile:
     """Build CSR + integrate the image into a uniform (R, η) cake.
 
@@ -214,6 +215,14 @@ def integrate_cake(
         Masked pixels are removed from the numerator AND the denominator.
         Zeroing them alone would not help — that is exactly the state the code
         was already in.
+    bins :
+        ``"all"`` (default) fills every cake cell. ``"windows"`` maps only the
+        R bins that ``extract_fitted_points`` reads -- those within
+        ``Width / 2`` of a ring -- and leaves every other cell 0 (intensity
+        and coverage). A cell's value depends only on the pixels overlapping
+        it, so the window cells are the same as with ``"all"``; the map is
+        several times smaller. For callers that only extract fitted points.
+        The bilinear/floor RAM check then sees the smaller map.
     """
     if dark is not None:
         image = image - dark
@@ -244,7 +253,20 @@ def integrate_cake(
         R_bin_size=params.RBinSize, eta_bin_size=params.EtaBinSize,
     )
 
-    pmap_result = build_map(ip, verbose=False)
+    if bins not in ("all", "windows"):
+        raise ValueError(f"bins must be 'all' or 'windows', got {bins!r}")
+    R_edges = np.linspace(ip.RMin, ip.RMin + ip.RBinSize * ip.n_r_bins, ip.n_r_bins + 1)
+    R_centers = 0.5 * (R_edges[:-1] + R_edges[1:])
+    r_sub = None
+    if bins == "windows":
+        # Exactly the selection extract_fitted_points makes, per ring.
+        keep = np.zeros(ip.n_r_bins, dtype=bool)
+        for r_ideal in rt.r_ideal_px:
+            keep |= np.abs(R_centers - r_ideal) <= half_px
+        if keep.any() and not keep.all():
+            r_sub = np.flatnonzero(keep)
+
+    pmap_result = build_map(ip, verbose=False, r_bin_subset=r_sub)
     from midas_integrate.bin_io import PixelMap as _PixelMap
     pmap = _PixelMap(
         pxList=pmap_result.pxList,
@@ -255,9 +277,10 @@ def integrate_cake(
     # Choose bilinear vs floor from available RAM (large detectors can OOM the
     # bilinear CSR build); the entry count drives the estimate.
     mode = _choose_cake_mode(int(pmap.counts.sum()), cake_mode)
+    n_r_map = ip.n_r_bins if r_sub is None else int(r_sub.size)
     geom = build_csr(
         pmap,
-        n_r=ip.n_r_bins, n_eta=ip.n_eta_bins,
+        n_r=n_r_map, n_eta=ip.n_eta_bins,
         n_pixels_y=ip.NrPixelsY, n_pixels_z=ip.NrPixelsZ,
         bc_y=ip.BC_y, bc_z=ip.BC_z,
         device="cpu", dtype=torch.float64,
@@ -276,7 +299,7 @@ def integrate_cake(
     # ``coverage`` are then guaranteed to be the same ratio's numerator and
     # denominator. (Measured equal to ``CSR @ ones`` to 4.7e-8 relative, with
     # exact agreement on which bins are zero, in both floor and bilinear modes.)
-    coverage = geom.area_per_bin.reshape(ip.n_r_bins, ip.n_eta_bins).numpy()
+    coverage = geom.area_per_bin.reshape(n_r_map, ip.n_eta_bins).numpy()
 
     if mask is None:
         cake = integrate(img_t, geom, mode=mode, normalize=True).numpy()
@@ -297,10 +320,18 @@ def integrate_cake(
         cake = np.where(coverage > 0.0, raw / np.where(coverage > 0.0,
                                                        coverage, 1.0), 0.0)
 
-    R_edges = np.linspace(ip.RMin, ip.RMin + ip.RBinSize * ip.n_r_bins, ip.n_r_bins + 1)
+    cake = np.asarray(cake).reshape(n_r_map, ip.n_eta_bins)
+    coverage = np.asarray(coverage).reshape(n_r_map, ip.n_eta_bins)
+    if r_sub is not None:
+        # Back onto the full grid; cells outside the windows are never read.
+        full_cake = np.zeros((ip.n_r_bins, ip.n_eta_bins), dtype=cake.dtype)
+        full_cov = np.zeros((ip.n_r_bins, ip.n_eta_bins), dtype=coverage.dtype)
+        full_cake[r_sub] = cake
+        full_cov[r_sub] = coverage
+        cake, coverage = full_cake, full_cov
     eta_edges = np.linspace(ip.EtaMin, ip.EtaMax, ip.n_eta_bins + 1)
     return CakeProfile(
-        R_centers=0.5 * (R_edges[:-1] + R_edges[1:]),
+        R_centers=R_centers,
         eta_centers=0.5 * (eta_edges[:-1] + eta_edges[1:]),
         intensity=cake,
         coverage=coverage,
@@ -550,9 +581,10 @@ def run_estep(
     *, dark: Optional[np.ndarray] = None,
     cake_mode: str = "auto",
     mask: Optional[np.ndarray] = None,
+    bins: str = "all",
 ) -> Tuple[CakeProfile, List[FittedPoint]]:
     cake = integrate_cake(params, image, rt, dark=dark, cake_mode=cake_mode,
-                          mask=mask)
+                          mask=mask, bins=bins)
     fits = extract_fitted_points(cake, rt, params, snr_min=params.SNRMin)
     fits = _gate_noise_rings(fits, float(getattr(params, "MinRingSNR", 0.0) or 0.0))
     return cake, fits

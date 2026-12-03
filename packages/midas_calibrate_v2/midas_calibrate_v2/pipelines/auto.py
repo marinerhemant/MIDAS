@@ -725,12 +725,17 @@ def calibrate(
     # report a pass. It has to hold the pre-refinement values to mean anything.
     v1_seed = copy.deepcopy(v1)
 
+    # One E-step cache for both stages: the panel stage starts at the geometry
+    # the monolithic stage ended on, which that stage has already measured.
+    # Keys cover every E-step input (see autocalibrate), so reuse is exact.
+    estep_cache: dict = {}
     cr = autocalibrate(
         v1, image, dark=dark, mask=mask,
         n_iter=n_iter, lm_max_iter=lm_max_iter,
         dtype=dtype, device=device, verbose=verbose,
         build_residual_corr=build_residual_corr and panel_layout is None,
         residual_corr_path=bin_path if panel_layout is None else None,
+        estep_cache=estep_cache,
     )
 
     phase1_refined = [n for n, q in cr.spec.parameters.items() if q.refined]
@@ -804,7 +809,9 @@ def calibrate(
             dtype=dtype, device=device, verbose=verbose,
             build_residual_corr=build_residual_corr,
             residual_corr_path=bin_path,
+            estep_cache=estep_cache,
         )
+    del estep_cache
     refine_time = time.time() - t1
     u = cr.unpacked
 
