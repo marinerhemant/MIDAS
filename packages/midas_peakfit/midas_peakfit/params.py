@@ -39,6 +39,13 @@ class ZarrParams:
     nDarks: int = 0
     nFloods: int = 0
     nMasks: int = 0
+    # Optional per-pixel input uncertainty. Never set by parsing the archive:
+    # only ``zarr_io.attach_input_sigma`` turns it on, when propagation is
+    # explicitly requested. ``sigmaSource`` is a ``sigma_source.SigmaSource``.
+    hasSigma: bool = False
+    sigmaConst: float = 0.0  # > 0: uniform 1-sigma (counts), no array
+    sigmaModel: str = ""
+    sigmaSource: Optional[object] = None
     bytesPerPx: int = 2
     pixelType: str = "uint16"  # "uint16", "int32", "uint32", "float32", "float64"
 

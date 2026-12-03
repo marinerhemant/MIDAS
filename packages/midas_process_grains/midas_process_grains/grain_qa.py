@@ -447,7 +447,8 @@ def _geometry(params):
 def _stage_uncertainty(layer_dir: Path, g, params, res: GrainQAResult, *,
                        max_grains: Optional[int], log,
                        sigma_obs_px: Optional[float] = None,
-                       sigma_obs_frames: Optional[float] = None) -> None:
+                       sigma_obs_frames: Optional[float] = None,
+                       input_sigma: str = "off") -> None:
     import pandas as pd
     from .compute.hkl_ingest import read_hkls_csv
     from .compute.position_uncertainty import compute_per_grain_parameter_sigma
@@ -521,6 +522,21 @@ def _stage_uncertainty(layer_dir: Path, g, params, res: GrainQAResult, *,
             "sigma will be biased HIGH (~2.15x on shade_LSHR) because the seed "
             "carries far fewer spots than the refined grain.")
 
+    # Per-spot input uncertainty propagated from the pixels (SpotsSigma.csv,
+    # written by midas-transforms when the archive carried exchange/sigma).
+    per_spot = None
+    ss_path = layer_dir / "SpotsSigma.csv"
+    if input_sigma != "off" and ss_path.exists():
+        ss = pd.read_csv(ss_path, sep=r"\s+", engine="c")
+        px = float(geom.px)
+        per_spot = pd.DataFrame({
+            "sy_px": ss["sigmaYLab_um"].to_numpy(float) / px,
+            "sz_px": ss["sigmaZLab_um"].to_numpy(float) / px,
+            "s_frames": ss["sigmaOme_deg"].to_numpy(float) / abs(float(step)),
+        }, index=ss["SpotID"].astype(int))
+        res.provenance["input_sigma"] = str(ss_path)
+        log(f"  per-grain sigma: input sigma from {ss_path.name} "
+            f"({len(per_spot)} spots)")
     res.sigma = compute_per_grain_parameter_sigma(
         grain_OM=g.orient_mat[keep], grain_pos_um=g.positions[keep],
         rep_cand_idx=rows[keep], pk_path=need["pk"], inputall_df=inp,
@@ -528,6 +544,7 @@ def _stage_uncertainty(layer_dir: Path, g, params, res: GrainQAResult, *,
         hkls=hkls, geometry=geom, latc=lat[keep],
         omega_start_deg=float(getattr(params.base, "OmegaStart", 0) or 0),
         omega_step_deg=step, return_cov=True, log=log,
+        sigma_obs_per_spot=per_spot,
         **({} if sigma_obs_px is None else {"sigma_obs_px": float(sigma_obs_px)}),
         **({} if sigma_obs_frames is None
            else {"sigma_obs_frames": float(sigma_obs_frames)}))
@@ -570,6 +587,7 @@ def run_grain_qa(
     max_grains_sigma: Optional[int] = None,
     sigma_obs_px: Optional[float] = None,
     sigma_obs_frames: Optional[float] = None,
+    input_sigma: str = "off",
     log=None,
 ) -> GrainQAResult:
     """Audit one finished layer directory. See the module docstring."""
@@ -615,7 +633,8 @@ def run_grain_qa(
             min_spots=(DEFAULT_MIN_SPOTS if min_spots is None else min_spots))),
         ("uncertainty", lambda: _stage_uncertainty(
             layer_dir, g, params, res, max_grains=max_grains_sigma,
-            sigma_obs_px=sigma_obs_px, sigma_obs_frames=sigma_obs_frames, log=log)),
+            sigma_obs_px=sigma_obs_px, sigma_obs_frames=sigma_obs_frames,
+            input_sigma=input_sigma, log=log)),
         ("calibration", lambda: _stage_calibration(layer_dir, g, res)),
     ):
         if stage in skip:
@@ -669,6 +688,12 @@ def main(argv=None) -> int:
                         "over-assumes the omega channel.")
     p.add_argument("--max-grains-sigma", type=int, default=None,
                    help="cap the uncertainty stage; the rest still see all grains")
+    p.add_argument("--input-sigma", choices=["auto", "off"], default="off",
+                   help="'off' (default): the legacy uncertainty stage. 'auto': if "
+                        "the layer has SpotsSigma.csv (per-spot sigma propagated from "
+                        "a per-pixel input uncertainty), also report the sandwich "
+                        "sigma of a production-like (y, z, omega residual-weighted) "
+                        "estimator under it.")
     p.add_argument("--json", dest="json_out", help="write the summary as JSON")
     p.add_argument("--csv", dest="csv_out",
                    help="write the per-grain uncertainty table")
@@ -681,6 +706,7 @@ def main(argv=None) -> int:
         rel_threshold=a.rel_threshold, min_spots=a.min_spots,
         max_grains_sigma=a.max_grains_sigma,
         sigma_obs_px=a.sigma_obs_px, sigma_obs_frames=a.sigma_obs_frames,
+        input_sigma=a.input_sigma,
         log=(None if a.quiet else lambda *m, **k: print(*m, flush=True)))
     print(res.summary())
 

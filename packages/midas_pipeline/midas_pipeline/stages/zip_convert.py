@@ -202,6 +202,7 @@ def _run_ff(ctx: StageContext, started: float) -> StageResult:
         num_frame_chunks=cfg.num_frame_chunks,
         preproc_thresh=cfg.preproc_thresh,
         num_files_per_scan=cfg.num_files_per_scan,
+        sigma_loc=_raw_sigma_loc(cfg),
     ):
         raise RuntimeError(
             f"zip_convert(FF): failed to build the .MIDAS.zip for {layer_dir}. "
@@ -231,6 +232,7 @@ def _generate_zip(
     num_frame_chunks: Optional[int] = None,
     preproc_thresh: Optional[int] = None,
     num_files_per_scan: int = 1,
+    sigma_loc: Optional[str] = None,
 ) -> bool:
     """Generate one scan/layer ``*.MIDAS.zip`` via the ``midas_zipper`` package.
 
@@ -251,6 +253,8 @@ def _generate_zip(
         cmd += ["-preProcThresh", str(preproc_thresh)]
     if num_files_per_scan and num_files_per_scan > 1:
         cmd += ["-numFilesPerScan", str(num_files_per_scan)]
+    if sigma_loc:
+        cmd += ["-sigmaLoc", str(sigma_loc)]
     log_dir = scan_dir / "midas_log"
     log_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -269,6 +273,21 @@ def _generate_zip(
         LOG.error("zip_convert: midas_zipper.ff_zip crashed for %s: %s",
                   scan_dir, e)
         return False
+
+
+def _raw_sigma_loc(cfg) -> Optional[str]:
+    """Dataset to copy from raw HDF5 frames into the archive as exchange/sigma.
+
+    Only with --uq and no explicit sigma source (file or scalar): then the
+    default is "the sigma sits in the same file as the data", at
+    --sigma-dataset (default exchange/sigma). Without --uq: None, so the
+    converter runs exactly as before.
+    """
+    if not getattr(cfg, "uq", False):
+        return None
+    if cfg.sigma_file or cfg.sigma_const is not None or cfg.abs_error_bound is not None:
+        return None
+    return cfg.sigma_dataset or "exchange/sigma"
 
 
 def _tail(path: Path, n: int = 8) -> list[str]:

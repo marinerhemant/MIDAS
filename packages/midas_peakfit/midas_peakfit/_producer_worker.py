@@ -22,8 +22,12 @@ import numpy as np
 import zarr
 
 from midas_peakfit.connected import find_regions, filter_regions_by_size
-from midas_peakfit.preprocess import apply_threshold, correct_frame, mask_touch_map
-from midas_peakfit.seeds import SeededRegion, saturated_region, seed_region
+from midas_peakfit.preprocess import (
+    apply_threshold, correct_frame, correct_sigma_frame, mask_touch_map,
+)
+from midas_peakfit.seeds import (
+    SeededRegion, attach_pixel_variance, saturated_region, seed_region,
+)
 from midas_peakfit.zarr_io import frame_omega, read_with_retry
 
 # Workers each cache the Zarr handle once. Per-worker decompression
@@ -98,6 +102,15 @@ def _reopen_store() -> None:
     _state["data"] = zarr.open_group(store=store, mode="r")["exchange/data"]
 
 
+def _sigma_frame(src, idx: int, shape) -> np.ndarray:
+    """One raw-layout sigma frame; a failed read drops the handle for the retry."""
+    try:
+        return src.frame(idx, shape)
+    except Exception:
+        src.reopen()
+        raise
+
+
 def process_frame_in_worker(
     local_idx: int,
 ) -> Tuple[int, float, int, List[SeededRegion], int]:
@@ -141,6 +154,17 @@ def process_frame_in_worker(
         bg_bins=bg_bins,
         mask=mask,
     )
+    var_img = None
+    src = getattr(p, "sigmaSource", None)
+    if getattr(p, "hasSigma", False) and src is not None:
+        sig = read_with_retry(
+            lambda: _sigma_frame(src, local_idx, raw.shape),
+            f"Sigma frame (index {local_idx}) from {src.describe()}")
+        var_img = correct_sigma_frame(
+            sig, NrPixels=p.NrPixels, NrPixelsY=p.NrPixelsY, NrPixelsZ=p.NrPixelsZ,
+            transform_options=p.TransOpt, flood=flood, good_coords=good_coords,
+            bc=p.bc, mask=mask,
+        )
     img_corr = apply_threshold(corrected, good_coords)
     regions_all = find_regions(img_corr, good_coords)
     regions = filter_regions_by_size(regions_all, p.minNrPx, p.maxNrPx)
@@ -162,6 +186,7 @@ def process_frame_in_worker(
             compute_moments=compute_moments,
         )
         if sr is not None:
+            attach_pixel_variance(sr, var_img)
             seeded_list.append(sr)
         else:
             # Saturation is the only None case: record it, don't drop it.

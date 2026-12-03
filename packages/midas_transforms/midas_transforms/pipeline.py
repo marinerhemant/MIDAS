@@ -187,6 +187,14 @@ class Pipeline:
             if pr.merge.saturated is not None:
                 csv_io.write_result_csv(out_dir / "SaturatedSpots.csv",
                                         pr.merge.saturated)
+            if self.allpeaks_ps_bin is not None:
+                # Input-uncertainty propagation (only when peakfit wrote
+                # AllPeaks_PS_cov.bin, i.e. the archive carried a sigma).
+                from .merge.uncertainty import write_merged_sigmas_if_available
+                sig = write_merged_sigmas_if_available(
+                    Path(self.allpeaks_ps_bin).parent, out_dir)
+                if sig is not None:
+                    print(f"[merge] input-sigma propagated to merged spots: {sig}")
         if pr.radius is not None:
             csv_io.write_radius_csv(
                 out_dir / f"Radius_StartNr_1_EndNr_{self.zarr_params.EndNr}.csv",
@@ -209,6 +217,12 @@ class Pipeline:
             # midas-process-grains has for the Kenesei strain gauge; without
             # it every grain's strain pegs at the ±0.01 bound.
             fs = pr.fit_setup
+            # Input-uncertainty propagation, px -> lab (needs the merged
+            # sigma table written above; absent -> nothing written).
+            from .fit_setup.uncertainty import write_spot_sigmas_if_available
+            ssig = write_spot_sigmas_if_available(out_dir, self.zarr_params, fs)
+            if ssig is not None:
+                print(f"[fit_setup] input-sigma propagated to lab frame: {ssig}")
             if fs.ring_numbers is not None:
                 from .fit_setup.core import write_ring_tables
                 write_ring_tables(out_dir, fs.ring_numbers, fs.per_ring_count,

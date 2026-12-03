@@ -76,6 +76,8 @@ Two binary files in `{ResultFolder}/Temp/`:
 - `AllPeaks_PS.bin` — peak summary (29 columns × nPeaks per frame; see
   `FF_HEDM/src/PeaksFittingConsolidatedIO.h` for layout).
 - `AllPeaks_PX.bin` — pixel coordinates for each peak.
+- `AllPeaks_PS_cov.bin` — only with `--input-sigma on|auto`: per-peak covariance
+  from a per-pixel input σ (see `manuals/FF_Uncertainty_Quantification.md`).
 
 These files are byte-compatible with the C tool's output and readable by
 `ConsolidatedPeakReader`/`ConsolidatedPixelReader` in that header.

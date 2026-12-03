@@ -566,7 +566,56 @@ def process_hdf5_scan(config, z_groups, zRoot):
                 total_bytes = total_frames_this_file * frame_bytes
                 print(f"    File {i+1} done: {total_frames_this_file} frames in {total_elapsed:.1f}s "
                       f"({total_bytes/total_elapsed/1e6:.0f} MB/s)", flush=True)
+    if config.get('sigmaLoc'):
+        _copy_hdf5_sigma(file_list, config['sigmaLoc'], data_loc, skip_frames,
+                         z_groups['exc'], total_frames_to_write, z_offset, nZ, nY,
+                         compressor)
     return output_dtype
+
+
+def _copy_hdf5_sigma(file_list, sigma_loc, data_loc, skip_frames, z_exc, n_total,
+                     n_written, nZ, nY, compressor):
+    """Copy a per-pixel 1-sigma map stored next to the frames into exchange/sigma.
+
+    Only runs when ``-sigmaLoc`` is given (input-uncertainty runs); the frame
+    stacking is the data's own (all frames of file 1, frames ``skip_frames:``
+    of files 2+), so sigma frame i belongs to data frame i. The sigma is not
+    dark-subtracted or thresholded: a constant offset does not change it.
+    """
+    first_has = None
+    sig = None
+    off = 0
+    for i, fn in enumerate(file_list):
+        with BZ2Context(fn) as uncompressed_fn:
+            with h5py.File(uncompressed_fn, 'r') as hf:
+                if data_loc not in hf:
+                    continue
+                has = sigma_loc in hf
+                if first_has is None:
+                    first_has = has
+                    if not has:
+                        print(f"  - Note: no '{sigma_loc}' in {fn}; no sigma map copied "
+                              f"(input uncertainty must come from elsewhere).")
+                        return
+                    sig = z_exc.create_dataset('sigma', shape=(n_total, nZ, nY),
+                                               dtype='<f4', chunks=(1, nZ, nY),
+                                               compression=compressor)
+                    sig.attrs['source'] = f"{sigma_loc} (raw HDF5)"
+                elif not has:
+                    raise KeyError(f"'{sigma_loc}' is in the first data file but not in {fn}")
+                d_shape, s_shape = hf[data_loc].shape, hf[sigma_loc].shape
+                if tuple(s_shape) != tuple(d_shape):
+                    raise ValueError(f"{fn}: sigma '{sigma_loc}' shape {s_shape} != data "
+                                     f"'{data_loc}' shape {d_shape}")
+                start = skip_frames if i > 0 else 0
+                for j in range(start, d_shape[0], 64):
+                    blk = np.asarray(hf[sigma_loc][j:min(j + 64, d_shape[0])], dtype='<f4')
+                    sig[off:off + len(blk)] = blk
+                    off += len(blk)
+    if sig is not None:
+        if off != n_written:
+            raise ValueError(f"sigma map gave {off} frames but {n_written} data frames were written")
+        print(f"  - Copied sigma map '{sigma_loc}' -> exchange/sigma ({off} frames)")
 
 def process_multifile_scan(file_type, config, z_groups):
     """Processes a scan of multiple GE/TIFF/CBF files with SkipFrame logic and .bz2 support."""
@@ -945,6 +994,10 @@ def main():
     parser.add_argument('-numPxY', type=int, default=2048); 
     parser.add_argument('-numPxZ', type=int, default=2048)
     parser.add_argument('-omegaStep', type=float, default=0.0)
+    parser.add_argument('-sigmaLoc', type=str, default='',
+                        help="HDF5 input only: dataset holding a per-pixel 1-sigma map next to the "
+                             "frames (same shape as -dataLoc); copied into the archive as "
+                             "exchange/sigma for input-uncertainty propagation. Off by default.")
     parser.add_argument('-archiveLossless', type=str, default='', choices=['', 'dark', 'median', 'auto'],
                         help="lossless archive zip: store frame minus a background, bit-exact (see midas_zipper.archive); "
                              "background from the dark, the scan median, or whichever is smaller")
@@ -981,6 +1034,8 @@ def main():
     # file_ext = Path(config['dataFN']).suffix.lower()
     output_dtype = None
 
+    if config.get('sigmaLoc') and file_ext not in ['.h5', '.hdf5', '.zip']:
+        print(f"WARNING: -sigmaLoc applies to HDF5 input only; ignored for {file_ext} frames.")
     try:
         if file_ext in ['.h5', '.hdf5']: output_dtype = process_hdf5_scan(config, z_groups, zRoot)
         elif file_ext == '.zip':

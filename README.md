@@ -113,6 +113,7 @@ Full manuals are in the **[manuals/](manuals/)** directory. Start with the [manu
 | [GPU_Acceleration](manuals/GPU_Acceleration.md) | GPU-accelerated computation (CUDA) |
 | [FF_Calibration](manuals/FF_Calibration.md) | FF-HEDM geometry calibration |
 | [FF_Analysis](manuals/FF_Analysis.md) | FF-HEDM grain indexing and fitting |
+| [FF_Uncertainty_Quantification](manuals/FF_Uncertainty_Quantification.md) | FF-HEDM with per-pixel input uncertainty (`--uq`) |
 | [FF_Match_Stack_Reconstructions](manuals/FF_Match_Stack_Reconstructions.md) | Grain matching across load states and layer stitching |
 | [FF_Radial_Integration](manuals/FF_Radial_Integration.md) | Radial integration / caking |
 | [FF_Interactive_Plotting](manuals/FF_Interactive_Plotting.md) | Interactive FF-HEDM visualization |

@@ -459,6 +459,36 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--one-sol-per-vox", type=int, default=1, choices=[0, 1])
     run.add_argument("--peak-fit-gpu", action="store_true")
 
+    # Input-uncertainty propagation (off unless --uq)
+    uqg = run.add_argument_group(
+        "input uncertainty (UQ)",
+        "Off by default: without --uq the run is the legacy routine, whatever "
+        "the archive holds. With --uq a per-pixel 1-sigma map is propagated "
+        "through peakfit, merge and fit_setup (AllPeaks_PS_cov.bin, "
+        "MergedSpotsSigma.csv, SpotsSigma.csv); then run `midas-pipeline uq` "
+        "for GrainsUQ.csv. Default sigma source: exchange/sigma in the data "
+        "file (the .MIDAS.zip, or the raw HDF5 it is built from), then an "
+        "abs_error_bound / sigma_const attribute on exchange/data.")
+    uqg.add_argument("--uq", action="store_true",
+                     help="propagate the per-pixel input uncertainty")
+    uqg.add_argument("--sigma-file", default=None, metavar="PATH",
+                     help="sigma map in a separate file: HDF5 (.h5/.hdf5/.hdf/"
+                          ".nxs/.nx5) or NumPy (.npy/.npz), shape (nFrames, "
+                          "NrPixelsZ, NrPixelsY) exactly like exchange/data in "
+                          "the .MIDAS.zip, raw layout, counts")
+    uqg.add_argument("--sigma-dataset", default=None, metavar="NAME",
+                     help="dataset holding the sigma map: in --sigma-file (HDF5 "
+                          "default exchange/sigma; .npz default 'sigma' or its "
+                          "only array), else in the data file")
+    uqg.add_argument("--sigma-const", type=float, default=None, metavar="S",
+                     help="uniform 1-sigma (counts) for every pixel")
+    uqg.add_argument("--abs-error-bound", type=float, default=None, metavar="EB",
+                     help="compressor absolute error bound; sigma = EB/sqrt(3)")
+    uqg.add_argument("--input-sigma-mc", type=int, default=16, metavar="K",
+                     help="noisy refits per small peak for its sigma (default 16)")
+    uqg.add_argument("--input-sigma-mc-max-iter", type=int, default=30, metavar="N",
+                     help="iteration cap for those refits (default 30)")
+
     # sr-midas
     run.add_argument("--run-sr", action="store_true")
     run.add_argument("--srfac", type=int, default=8)
@@ -537,6 +567,35 @@ def _build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--device", choices=["cpu", "cuda", "mps"], default="cuda")
     rp.add_argument("--dtype", choices=["float32", "float64"], default="float64")
     rp.add_argument("--n-cpus", type=int, default=16)
+
+    uq = sub.add_parser(
+        "uq", help="per-grain uncertainty for a finished FF layer -> GrainsUQ.csv "
+                   "(propagated input sigma (+) measured reconstruction floor)")
+    uq.add_argument("--params", required=True)
+    uq.add_argument("--result", required=True, help="the run's result directory")
+    uq.add_argument("--zarr", required=True, help="the input archive the layer was run on")
+    uq.add_argument("--layer", type=int, default=1)
+    uq.add_argument("--null-runs", type=int, default=8,
+                    help="null reruns for the floor (0 = propagated only)")
+    uq.add_argument("--dither", type=float, default=0.01,
+                    help="null-run dither amplitude, counts (breaks ties only)")
+    uq.add_argument("--seed", type=int, default=0)
+    uq.add_argument("--min-null-matches", type=int, default=4)
+    uq.add_argument("--device", choices=["cpu", "cuda", "mps"], default="cpu")
+    uq.add_argument("--n-cpus", type=int, default=8)
+    uq.add_argument("--keep-null-archives", action="store_true")
+    uq.add_argument("--material", default=None,
+                    help="midas_stress stiffness library name (e.g. Ni, Fe, Cu, Ti) "
+                         "for the stress columns")
+    uq.add_argument("--cij", type=float, nargs="+", default=None,
+                    help="elastic constants, GPa: C11 C12 C44 (cubic) or "
+                         "C11 C12 C13 C33 C44 (hexagonal)")
+    uq.add_argument("--lattice-ref", type=float, nargs=6, default=None,
+                    help="strain-free lattice a b c alpha beta gamma (default: the "
+                         "layer paramstest LatticeConstant)")
+    uq.add_argument("--run-arg", action="append", default=[], metavar="ARG",
+                    help="extra argument passed to each null 'midas-pipeline run' "
+                         "(repeat; use the same options as the main run)")
 
     ins = sub.add_parser("inspect", help="dump per-stage timings + grain count")
     ins.add_argument("layer_dir")
@@ -956,6 +1015,13 @@ def build_config(args: argparse.Namespace) -> PipelineConfig:
         do_peak_search=args.do_peak_search,
         one_sol_per_vox=bool(args.one_sol_per_vox),
         peak_fit_gpu=args.peak_fit_gpu,
+        uq=getattr(args, "uq", False),
+        sigma_file=getattr(args, "sigma_file", None),
+        sigma_dataset=getattr(args, "sigma_dataset", None),
+        sigma_const=getattr(args, "sigma_const", None),
+        abs_error_bound=getattr(args, "abs_error_bound", None),
+        input_sigma_mc=getattr(args, "input_sigma_mc", 16),
+        input_sigma_mc_max_iter=getattr(args, "input_sigma_mc_max_iter", 30),
         run_sr=args.run_sr,
         srfac=args.srfac,
         sr_config_path=args.sr_config,
@@ -1109,6 +1175,19 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_uq(args: argparse.Namespace) -> int:
+    from .uq import UQConfig, run_uq
+    out = run_uq(UQConfig(
+        params_file=Path(args.params).resolve(), result_dir=Path(args.result).resolve(),
+        zarr=Path(args.zarr).resolve(), layer=args.layer, null_runs=args.null_runs,
+        dither_amp=args.dither, seed=args.seed, device=args.device,
+        n_cpus=args.n_cpus, min_null_matches=args.min_null_matches,
+        keep_null_archives=args.keep_null_archives, run_args=list(args.run_arg),
+        material=args.material, cij=args.cij, lattice_ref=args.lattice_ref))
+    print(f"wrote {out}")
+    return 0
+
+
 def _cmd_seed(args: argparse.Namespace) -> int:
     print("seed: standalone merged-FF seeding sub-pipeline lands in P7.",
           file=sys.stderr)
@@ -1128,6 +1207,7 @@ _DISPATCH = {
     "inspect": _cmd_inspect,
     "simulate": _cmd_simulate,
     "seed": _cmd_seed,
+    "uq": _cmd_uq,
 }
 
 

@@ -772,6 +772,23 @@ class PipelineConfig:
     one_sol_per_vox: bool = True
     peak_fit_gpu: bool = False             # midas-peakfit torch backend
 
+    # Input-uncertainty propagation (UQ). OFF unless uq=True: a run without it
+    # is the legacy routine, whatever the archive holds. With uq=True a
+    # per-pixel 1-sigma map is carried through peakfit -> merge -> fit_setup
+    # (AllPeaks_PS_cov.bin, MergedSpotsSigma.csv, SpotsSigma.csv); run
+    # ``midas-pipeline uq`` afterwards for GrainsUQ.csv. Sigma source, in
+    # order: sigma_const / abs_error_bound; sigma_file (HDF5 or .npy/.npz,
+    # dataset sigma_dataset); the archive's sigma_dataset (default
+    # exchange/sigma) -- copied in from the raw HDF5 when the archive is built
+    # from raw HDF5 frames; an abs_error_bound / sigma_const attribute.
+    uq: bool = False
+    sigma_file: Optional[str] = None
+    sigma_dataset: Optional[str] = None
+    sigma_const: Optional[float] = None
+    abs_error_bound: Optional[float] = None
+    input_sigma_mc: int = 16
+    input_sigma_mc_max_iter: int = 30
+
     # sr-midas
     run_sr: bool = False
     srfac: int = 8
@@ -828,6 +845,15 @@ class PipelineConfig:
             self.resume = "from"
         if self.layer_selection is None:
             self.layer_selection = LayerSelection()
+        _sig_given = [n for n in ("sigma_file", "sigma_dataset", "sigma_const",
+                                  "abs_error_bound") if getattr(self, n) is not None]
+        if _sig_given and not self.uq:
+            raise ValueError(
+                f"{', '.join(_sig_given)} given but uq is off; add --uq to "
+                f"propagate input uncertainty (without it the run is the "
+                f"legacy routine and would silently ignore them)")
+        if self.sigma_file:
+            self.sigma_file = str(Path(self.sigma_file).resolve())
         # peakfit is the long pole of an FF run; make it honour n_cpus unless
         # the caller deliberately set a different local count.
         if self.n_cpus_local <= 0:
