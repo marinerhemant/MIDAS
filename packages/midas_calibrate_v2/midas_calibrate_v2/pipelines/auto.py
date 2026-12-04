@@ -149,13 +149,14 @@ class AutoCalibrationResult:
     #: ``IterRecord`` has always computed these; they simply were not surfaced.
     post_residual_strain_median_uE: Optional[float] = None
     post_residual_strain_trim_uE: Optional[float] = None
-    # Per-parameter 1σ from the Gauss-Newton covariance at MAP, keyed by v2
-    # parameter name.  Empty when the Jacobian is singular.  A refined
+    # Per-parameter 1σ from the matched M-step Laplace covariance, keyed by v2
+    # parameter name. Empty when uncertainty is unavailable. A refined
     # parameter whose |value| is well under its σ is not measured by the data,
     # however confident the point estimate looks.
     sigma: Dict[str, float] = field(default_factory=dict)
     # Refined parameters that are consistent with zero (|value| < n·σ) or are
     # sitting on a bound.  These are the ones to freeze and re-run.
+    # ``at_bounds`` names vector elements as ``p[i]``.
     unconstrained: List[str] = field(default_factory=list)
     at_bounds: List[str] = field(default_factory=list)
     #: Per-ELEMENT 1σ for vector-valued refined parameters (``panel_delta_yz``
@@ -212,6 +213,16 @@ class AutoCalibrationResult:
     seed_method: str = "unknown"
     seed_note: str = ""
     iter_history: List[Dict] = field(default_factory=list)
+    #: Full covariance and its exact M-step observations/spec/validity.
+    #: ``None`` when uncertainty could not be calculated; sigmas alone do not
+    #: certify a stationary fit or Gaussian errors away from active windows.
+    uncertainty: object = field(default=None, repr=False)
+    #: Refined vector ELEMENTS (``p[i]``) the data cannot measure by
+    #: construction, mapped to the reason: a per-(panel, ring) cell or a panel
+    #: with no fits, or the gauge panel the forward model holds at zero. Their
+    #: ``sigma_vector`` entries are NaN; they are not counted as free
+    #: parameters and are not in ``undetermined``.
+    excluded: Dict[str, str] = field(default_factory=dict)
 
     def to_integration_spec(
         self,
@@ -813,8 +824,8 @@ def calibrate(
     # A point estimate says nothing about whether the data constrained it.
     # Refining the radial distortion on a narrow-azimuth frame returns
     # confident-looking coefficients whose σ is larger than the value — and
-    # silently railed several of them.  Compute the Gauss-Newton covariance at
-    # MAP and flag every refined parameter that is consistent with zero or is
+    # silently railed several of them. Compute the matched M-step covariance
+    # and flag every refined parameter that is consistent with zero or is
     # sitting on a bound, so the caller can freeze it and re-run.
     sigma: Dict[str, float] = {}
     sigma_vector: Dict[str, np.ndarray] = {}
@@ -826,37 +837,45 @@ def calibrate(
     undetermined: List[str] = []
     at_bounds: List[str] = []
     diag_results: List = []
-    try:
-        from ..inference.laplace import laplace_at_map
-        from ..loss.pseudo_strain import pseudo_strain_residual
-        fd = cr.fits_final
-        if fd is not None:
-            def _nll(unp):
-                r = pseudo_strain_residual(
-                    fd.Y_pix, fd.Z_pix, fd.ring_two_theta_deg, unp,
-                    rho_d=fd.rho_d, weights=fd.weights,
-                    panel_layout=panel_layout, panel_idx=fd.panel_idx,
-                    ring_idx=fd.ring_idx)
-                n_par = max(sum(1 for p in cr.spec.parameters.values() if p.refined), 1)
-                dof = max(int(r.numel()) - n_par, 1)
-                s2 = float((r * r).sum().detach()) / dof
-                return 0.5 * (r * r).sum() / max(s2, 1e-30)
-            lap = laplace_at_map(cr.spec, _nll, u)
+    uncertainty = None
+    excluded: Dict[str, str] = {}
+    fd = cr.fits_final
+    # Four stages, each with its own failure warning. They used to share one
+    # `try`, so a failure in the first (nonpositive dof on a finely tiled
+    # detector) also discarded the tiled global sigma and every gate.
+    #
+    # (1) Conditional uncertainty on the selected M-step's own observations.
+    if fd is not None:
+        try:
+            from ..inference.calibration_uncertainty import calibration_uncertainty
+            uncertainty = calibration_uncertainty(cr, panel_layout=panel_layout)
+            lap = uncertainty.laplace
+            excluded = dict(uncertainty.excluded)
+            if not uncertainty.valid:
+                warnings.warn(f"calibrate(): conditional uncertainty is {uncertainty.status}; "
+                              "do not interpret its sigmas as certified Gaussian errors",
+                              UserWarning, stacklevel=2)
             sig_all = lap.sigma_per_dim.detach().cpu().numpy()
             off = 0
             for nm, sz in zip(lap.refined_names, lap.refined_sizes):
                 blk = sig_all[off:off + sz]
                 if sz == 1:
-                    sigma[nm] = float(blk[0])
+                    if nm not in excluded:
+                        sigma[nm] = float(blk[0])
                 else:
                     # Vector-valued: record every element. These were dropped
                     # entirely before 2026-08-29 even though the Laplace
                     # computes them (240 dims on the 48-panel Pilatus).
+                    # Structurally unmeasurable elements (cells/panels with no
+                    # fits, the gauge panel) stay NaN and are listed in
+                    # `excluded`, not in `undetermined`.
                     sigma_vector[nm] = np.asarray(blk, dtype=float).copy()
                     val_v = np.asarray(
                         torch.as_tensor(u[nm]).detach().cpu().reshape(-1),
                         dtype=float)
                     for k in range(sz):
+                        if f"{nm}[{k}]" in excluded:
+                            continue
                         sg_k = float(blk[k])
                         if not np.isfinite(sg_k) or sg_k <= 0.0:
                             undetermined.append(f"{nm}[{k}]")
@@ -868,8 +887,9 @@ def calibrate(
             # the extra DOF are fitting noise. Measured on the real 48-panel
             # Pilatus with per-panel shift+Lsd+p2: of 240 refined DOF, 69 were
             # undetermined and 133 more consistent with zero — only 38 carried
-            # information, and nothing said so.
-            n_dof = sum(lap.refined_sizes) if lap.refined_names else 0
+            # information, and nothing said so. Excluded elements are not
+            # counted on either side.
+            n_dof = int(uncertainty.metrics["n_free_dimensions"])
             n_dead = len(undetermined) + len(unconstrained)
             if n_dof >= 10 and n_dead > 0.5 * n_dof:
                 warnings.warn(
@@ -887,54 +907,91 @@ def calibrate(
                     "`sigma_vector`, `unconstrained` and `at_bounds` are empty "
                     "because nothing was measured, not because everything is "
                     "fine.", UserWarning, stacklevel=2)
-            # Tiled detector: the Laplace above is conditional on frozen
-            # globals, so it has no sigma for Lsd/BC/tilts/distortion. Free them
-            # together with the per-(panel, ring) offsets under a stated gauge.
-            if panel_layout is not None and panel_mode == "radius" \
-                    and "panel_ring_delta_r" in cr.spec.parameters:
-                try:
-                    from ..inference.tiled_sigma import tiled_global_sigma
-                    ts = tiled_global_sigma(
-                        cr.spec, u, fd, panel_layout=panel_layout,
-                        free_globals=phase1_refined)
-                    if ts is not None:
-                        for nm, sg_ in ts.sigma.items():
-                            if nm != "panel_ring_delta_r" and nm not in sigma:
-                                sigma[nm] = sg_
-                        sigma_alt = {k: v for k, v in ts.sigma_alt.items()
-                                     if k != "panel_ring_delta_r"}
-                        sigma_gauge, sigma_alt_gauge = ts.gauge, ts.gauge_alt
-                        sigma_gauge_dependent = list(ts.gauge_dependent)
-                        if sigma_gauge_dependent:
-                            warnings.warn(
-                                "calibrate(): on this tiled detector the 1-sigma of "
-                                f"{', '.join(sigma_gauge_dependent)} is set by the "
-                                "choice of reference panel, not by the data alone "
-                                "(mean-panel and best-panel gauges differ by more than "
-                                "10x). `sigma` is the mean-panel gauge, `sigma_alt` the "
-                                "best-panel gauge; quote it with `sigma_gauge`.",
-                                UserWarning, stacklevel=2)
-                except Exception as e:
+        except Exception as e:
+            uncertainty = None
+            excluded = {}
+            warnings.warn(
+                f"calibrate(): the conditional uncertainty could not be computed "
+                f"({type(e).__name__}: {e}). `uncertainty` is None and `sigma` / "
+                f"`sigma_vector` carry no conditional entries; the tiled global "
+                f"sigma and the gates are computed separately.",
+                UserWarning, stacklevel=2)
+            if verbose:
+                print(f"[calibrate]   (conditional uncertainty skipped: {e})", flush=True)
+
+    # (2) Tiled detector: the conditional Laplace is conditional on frozen
+    # globals, so it has no sigma for Lsd/BC/tilts/distortion. Free them
+    # together with the per-(panel, ring) offsets under a stated gauge, on the
+    # same M-step observations and window as (1), not the re-extracted
+    # quality set.
+    if fd is not None and panel_layout is not None and panel_mode == "radius" \
+            and "panel_ring_delta_r" in cr.spec.parameters:
+        try:
+            if cr.uncertainty_fits is None or cr.uncertainty_spec is None:
+                raise ValueError("the selected M-step's observations/spec are "
+                                 "unavailable; fits_final is not substituted")
+            from ..inference.tiled_sigma import tiled_global_sigma
+            ts = tiled_global_sigma(
+                cr.uncertainty_spec, u, cr.uncertainty_fits,
+                panel_layout=panel_layout, free_globals=phase1_refined)
+            if ts is not None:
+                for nm, sg_ in ts.sigma.items():
+                    if nm != "panel_ring_delta_r" and nm not in sigma:
+                        sigma[nm] = sg_
+                sigma_alt = {k: v for k, v in ts.sigma_alt.items()
+                             if k != "panel_ring_delta_r"}
+                sigma_gauge, sigma_alt_gauge = ts.gauge, ts.gauge_alt
+                sigma_gauge_dependent = list(ts.gauge_dependent)
+                if sigma_gauge_dependent:
                     warnings.warn(
-                        f"calibrate(): the global sigma on this tiled detector could "
-                        f"not be computed ({type(e).__name__}: {e}); `sigma` holds no "
-                        f"global-geometry entry. That is a failure, not a clean result.",
+                        "calibrate(): on this tiled detector the 1-sigma of "
+                        f"{', '.join(sigma_gauge_dependent)} is set by the "
+                        "choice of reference panel, not by the data alone "
+                        "(mean-panel and best-panel gauges differ by more than "
+                        "10x). `sigma` is the mean-panel gauge, `sigma_alt` the "
+                        "best-panel gauge; quote it with `sigma_gauge`.",
                         UserWarning, stacklevel=2)
-            for nm, sg_ in sigma.items():
-                val = float(torch.as_tensor(u[nm]).reshape(-1)[0])
-                if not np.isfinite(sg_) or sg_ <= 0.0:
-                    # Not "perfectly determined" — see `undetermined`. The
-                    # |value| < σ test below cannot fire for these, so without
-                    # this they escaped every check silently.
-                    undetermined.append(nm)
-                elif abs(val) < sg_:
-                    unconstrained.append(nm)
-                bnds = cr.spec.parameters[nm].bounds
-                if bnds:
-                    span = abs(bnds[1] - bnds[0])
-                    if span > 0 and min(abs(val - bnds[0]),
-                                        abs(val - bnds[1])) < 1e-4 * span:
-                        at_bounds.append(nm)
+        except Exception as e:
+            warnings.warn(
+                f"calibrate(): the global sigma on this tiled detector could "
+                f"not be computed ({type(e).__name__}: {e}); `sigma` holds no "
+                f"global-geometry entry. That is a failure, not a clean result.",
+                UserWarning, stacklevel=2)
+
+    # (3) Scalar audit against the M-step window, plus vector elements on it.
+    try:
+        bounds_spec = (uncertainty.spec if uncertainty is not None
+                       else cr.uncertainty_spec or cr.spec)
+        for nm, sg_ in sigma.items():
+            val = float(torch.as_tensor(u[nm]).reshape(-1)[0])
+            if not np.isfinite(sg_) or sg_ <= 0.0:
+                # Not "perfectly determined" — see `undetermined`. The
+                # |value| < σ test below cannot fire for these, so without
+                # this they escaped every check silently.
+                undetermined.append(nm)
+            elif abs(val) < sg_:
+                unconstrained.append(nm)
+            bnds = bounds_spec.parameters[nm].bounds
+            if bnds:
+                span = abs(bnds[1] - bnds[0])
+                if span > 0 and min(abs(val - bnds[0]),
+                                    abs(val - bnds[1])) < 1e-4 * span:
+                    at_bounds.append(nm)
+        if uncertainty is not None:
+            # Elements of vector parameters, same window and tolerance.
+            at_bounds.extend(nm for nm in uncertainty.at_bounds
+                             if "[" in nm and nm not in at_bounds)
+    except Exception as e:
+        warnings.warn(
+            f"calibrate(): the sigma/bounds audit could not be completed "
+            f"({type(e).__name__}: {e}); `unconstrained` / `undetermined` / "
+            f"`at_bounds` may be incomplete.", UserWarning, stacklevel=2)
+
+    # (4) Gates. These grade the independently re-extracted `fits_final` on
+    # purpose: they judge how well the returned geometry explains a fresh
+    # extraction, which is not the statistical question asked in (1)/(2).
+    if fd is not None:
+        try:
             from .diagnostics import run_all_gates
             diag_results = run_all_gates(
                 v1_init=v1_seed, unpacked=u, history=cr.history, fits=fd,
@@ -945,22 +1002,17 @@ def calibrate(
                 seed_method=seed_method, seed_note=seed_note,
                 seed_BC_y=seed.bc_y, seed_BC_z=seed.bc_z,
                 NrPixelsY=NY, NrPixelsZ=NZ))
-    except Exception as e:                    # diagnostics must never fail a run
-        # ...but it must not fail SILENTLY either. This used to report only
-        # under `verbose`, so with the default verbose=False a failure here
-        # returned a result whose `sigma`, `unconstrained`, `at_bounds` and
-        # `diagnostics` were all empty, with nothing printed — and an empty
-        # gate list used to read back as "ok" (see
-        # diagnostics.worst_severity). Warn unconditionally.
-        warnings.warn(
-            f"calibrate(): uncertainty/diagnostics could not be computed "
-            f"({type(e).__name__}: {e}). The returned result has NO sigma, NO "
-            f"unconstrained/at_bounds list and NO gate results — do not read "
-            f"their emptiness as a clean bill of health.",
-            UserWarning, stacklevel=2)
-        if verbose:
-            print(f"[calibrate]   (uncertainty/diagnostics skipped: {e})",
-                  flush=True)
+        except Exception as e:                # diagnostics must never fail a run
+            # ...but it must not fail SILENTLY either. An empty gate list
+            # used to read back as "ok" (see diagnostics.worst_severity).
+            diag_results = []
+            warnings.warn(
+                f"calibrate(): the diagnostic gates could not be computed "
+                f"({type(e).__name__}: {e}). The returned result has NO gate "
+                f"results — do not read their emptiness as a clean bill of health.",
+                UserWarning, stacklevel=2)
+            if verbose:
+                print(f"[calibrate]   (diagnostics skipped: {e})", flush=True)
 
     if verbose:
         if unconstrained:
@@ -1000,6 +1052,17 @@ def calibrate(
             "sigma": sigma,
             "unconstrained": unconstrained,
             "at_bounds": at_bounds,
+            # Without this a reader of `sigma` cannot tell that the sigmas
+            # were flagged (rank deficient, on a bound, nonstationary, ...).
+            "uncertainty": (None if uncertainty is None else {
+                "status": uncertainty.status,
+                "valid": uncertainty.valid,
+                "matrix_valid": uncertainty.matrix_valid,
+                "at_bounds": list(uncertainty.at_bounds),
+                "observation_source": uncertainty.observation_source,
+                "metrics": dict(uncertainty.metrics),
+                "excluded": dict(uncertainty.excluded),
+            }),
             "diagnostics": [{"name": d.name, "severity": d.severity,
                               "message": d.message} for d in diag_results],
             "wavelength_A": wavelength,
@@ -1055,12 +1118,12 @@ def calibrate(
                             if cr.history else None),
         residual_corr_map=cr.residual_corr_map,
         residual_corr_bin_path=bin_path,
-        sigma=sigma, sigma_vector=sigma_vector,
+        sigma=sigma, sigma_vector=sigma_vector, uncertainty=uncertainty,
         sigma_gauge=sigma_gauge, sigma_alt=sigma_alt,
         sigma_alt_gauge=sigma_alt_gauge,
         sigma_gauge_dependent=sigma_gauge_dependent,
         unconstrained=unconstrained, undetermined=undetermined,
-        at_bounds=at_bounds,
+        at_bounds=at_bounds, excluded=excluded,
         calibrants=cal_names, diagnostics=diag_results,
         seed_seconds=seed_time, refine_seconds=refine_time,
         seed_BC_y=seed.bc_y, seed_BC_z=seed.bc_z, seed_Lsd=seed.Lsd,

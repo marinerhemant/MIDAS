@@ -16,6 +16,45 @@ Fully differentiable detector calibration for MIDAS.
 - **Multi-calibrant exposures** — CeO2 *and* LaB6 (or any mix) on one frame. The ring table carries both phases, blended rings are excluded automatically, and the residual is reported **per phase** so the calibrants can be checked against each other.
 - **Identifiability gates** — refusing to let you refine what the data cannot determine: azimuthal coverage vs the distortion harmonics, RhoD scaling vs the radial terms, and a per-parameter σ audit that flags coefficients consistent with zero or sitting on a bound.
 
+## Conditional calibration uncertainty
+
+`calibrate()` exposes the full calculation as `result.uncertainty`, alongside
+the scalar/vector `sigma` dictionaries. For the lower-level alternating fit:
+
+```python
+from midas_calibrate_v2.pipelines.single import autocalibrate
+from midas_calibrate_v2.inference.calibration_uncertainty import calibration_uncertainty
+
+fit = autocalibrate(params, image, mask=mask)
+uq = calibration_uncertainty(fit)
+print(uq.status, uq.valid, uq.at_bounds, uq.metrics)
+covariance = uq.laplace.cov
+parameter_order = uq.laplace.refined_names
+```
+
+The calculation uses `fit.uncertainty_fits` and `fit.uncertainty_spec`: the
+observations and optimization window actually used by the selected M-step.
+`fit.fits_final` remains the independently re-extracted set for image-quality
+scoring. Do not substitute it when calculating covariance, or combine a best
+geometry with the bounds of a later rejected iterate. Different observation
+counts for uncertainty and quality scoring are intentional.
+
+Noise variance is estimated once at that fit, with degrees of freedom equal
+to observations minus **scalar free dimensions**, including vector elements.
+Elements the data cannot measure by construction are not free dimensions: a
+per-(panel, ring) cell or a panel with no fits, and the shift/rotation of the
+gauge panel the forward model holds at zero. They are listed in
+`uq.excluded` (and `result.excluded`) with the reason, their sigma and
+covariance rows are NaN, and they are left out of the rank, stationarity and
+covariance calculations. `calibration.json` records the uncertainty status,
+metrics and excluded elements next to `sigma`, and `at_bounds` names vector
+elements as `name[i]`.
+Validity checks include Jacobian rank, local stationarity, matrix definiteness
+and active optimization windows. A finite sigma or an available matrix alone
+does not certify Gaussian error bars. Optimization windows are distinct from
+physical constraints; these conditional errors exclude fixed-input and model
+systematics. No second geometry fit or peak extraction is performed for UQ.
+
 ## Two calibrants on one exposure
 
 ```python

@@ -126,7 +126,15 @@ def test_panel_stage_reports_per_element_sigma():
         "per-element sigma — the gap is back")
     for nm, v in r.sigma_vector.items():
         assert isinstance(v, np.ndarray) and v.size > 1, f"{nm}: {v!r}"
-        assert (v >= 0).all(), f"{nm} has a negative sigma"
+        for k, s in enumerate(v):
+            if f"{nm}[{k}]" in r.excluded:
+                # the gauge panel / a panel with no fits: NaN, listed, not free
+                assert np.isnan(s), f"{nm}[{k}] is excluded but has sigma {s}"
+            else:
+                assert s >= 0, f"{nm}[{k}] has sigma {s}"
+    # panel 0 is the M-step gauge: its shift and rotation are not parameters
+    assert {"panel_delta_yz[0]", "panel_delta_yz[1]",
+            "panel_delta_theta[0]"} <= set(r.excluded)
     # every element is accounted for: determined, unconstrained, or undetermined
     total = sum(v.size for v in r.sigma_vector.values())
     named = len(r.undetermined) + len(r.unconstrained)

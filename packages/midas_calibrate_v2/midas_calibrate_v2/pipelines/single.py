@@ -8,6 +8,7 @@ LM over the parameter spec).  v2's value over v1 here is:
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -20,6 +21,7 @@ from midas_peakfit import GenericLMConfig
 from ..compat.from_v1 import spec_from_v1_params
 from ..io.transforms import apply_im_trans
 from ..forward.panels import PanelLayout
+from ..inference.calibration_uncertainty import M_STEP_FIX_PANEL_ID
 from ..inference.lm import lm_minimise
 from ..loss.pseudo_strain import pseudo_strain_residual, pseudo_strain_residual_both
 from ..parameters.spec import CalibrationSpec
@@ -68,6 +70,11 @@ class CalibrationResult:
     #: (after the residual map when it is kept, else the adopted iterate's).
     post_residual_strain_median_uE: Optional[float] = None
     post_residual_strain_trim_uE: Optional[float] = None
+    # The observations and ORIGINAL window used by the selected M-step.
+    # fits_final remains the independently re-extracted quality/scoring set.
+    # Its geometry is not generally stationary for that new observation set.
+    uncertainty_fits: Optional[FittedDataset] = None
+    uncertainty_spec: Optional[CalibrationSpec] = None
 
 
 def _summary_of(rec):
@@ -144,6 +151,9 @@ def autocalibrate(
     best_unpacked = None
     best_fits = None
     best_rec = None
+    best_spec = None
+    best_uncertainty_spec = None
+    best_uncertainty_fits = None
 
     for it in range(n_iter):
         # E-step (v1, proven).  Uses current v1_params geometry.
@@ -164,9 +174,15 @@ def autocalibrate(
                 rho_d=fits.rho_d, weights=fits.weights,
                 panel_layout=panel_layout, panel_idx=fits.panel_idx,
                 ring_idx=fits.ring_idx,
+                # Explicit so calibration_uncertainty can exclude the same
+                # gauge panel. spec.fix_panel_id is not consulted here.
+                fix_panel_id=M_STEP_FIX_PANEL_ID,
             )
             return r
 
+        # LM's window is moved below. Retain the actual optimized model and
+        # observations before that mutation and before honest re-extraction.
+        optimization_spec = copy.deepcopy(spec)
         unpacked, cost, rc = lm_minimise(
             spec, residual_fn,
             config=GenericLMConfig(max_iter=lm_max_iter, ftol_rel=1e-9, xtol_rel=1e-9),
@@ -276,11 +292,14 @@ def autocalibrate(
         )
         history.append(rec)
         fits_final = fits_scored
-        if mean_strain_uE < best_strain:
+        if mean_strain_uE <= best_strain:
             best_strain = mean_strain_uE
             best_rec = rec
             best_unpacked = {k: v.detach().clone() for k, v in unpacked.items()}
             best_fits = fits_scored
+            best_spec = copy.deepcopy(spec)
+            best_uncertainty_spec = optimization_spec
+            best_uncertainty_fits = fits
         if verbose:
             print(f"[v2 iter {it}] n_fits={rec.n_fitted:4d}  rc={rc}  "
                   f"strain={mean_strain_uE:8.1f}μϵ "
@@ -335,6 +354,9 @@ def autocalibrate(
                   f"last ({history[-1].mean_strain_uE:.1f}μϵ)")
         unpacked = best_unpacked
         fits_final = best_fits
+        # Geometry, ring-table metadata, initialization AND moving windows
+        # must come from the same iterate, not the rejected final attempt.
+        spec = best_spec
         for name, val in unpacked.items():
             if val.numel() != 1:
                 continue
@@ -447,6 +469,8 @@ def autocalibrate(
 
     return CalibrationResult(spec=spec, unpacked=unpacked or {},
                               history=history, fits_final=fits_final,
+                              uncertainty_fits=best_uncertainty_fits,
+                              uncertainty_spec=best_uncertainty_spec,
                               residual_corr_map=residual_map,
                               post_residual_strain_uE=post_strain,
                               post_residual_strain_median_uE=post_med,
