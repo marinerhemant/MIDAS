@@ -66,6 +66,27 @@ def test_segment_objects_drop_into_the_existing_superposition_helper():
 
 
 @pytest.mark.unit
+def test_network_and_helper_agree_at_a_rotated_mount():
+    """Both DDD paths map the crystal-frame network into the sample frame with
+    the same reference_orientation, so they stay interchangeable for any mount."""
+    import math
+    net = prismatic_loop(radius_um=0.02, burgers=(0, 0, 1.0), n_segments=12)
+    C6 = isotropic_stiffness(**CU)
+    t = math.radians(30.0)
+    U = torch.tensor([[1.0, 0.0, 0.0], [0.0, math.cos(t), -math.sin(t)],
+                      [0.0, math.sin(t), math.cos(t)]], dtype=torch.float64)
+    pts_c = _grid(n=6)
+    pts_s = pts_c @ U.T
+    via_helper = dislocation_deformation_field(pts_s, segment_dislocations(net, C6),
+                                               reference_orientation=U)
+    via_network = network_deformation_field(pts_s, net, C6, reference_orientation=U)
+    crystal = network_deformation_field(pts_c, net, C6)
+    eye = torch.eye(3, dtype=torch.float64)
+    assert torch.allclose(via_helper.F, via_network.F, rtol=1e-12)
+    assert torch.allclose(via_network.F - eye, U @ (crystal.F - eye) @ U.T, atol=1e-14)
+
+
+@pytest.mark.unit
 def test_infinite_lines_are_not_a_substitute_for_a_loop():
     """The mistake the old one-off script made, pinned.
 

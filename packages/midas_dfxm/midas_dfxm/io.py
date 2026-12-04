@@ -111,11 +111,14 @@ def make_grain_in_matrix_field(
 
     ``reference_orientation`` of the returned field is ``matrix_orientation``
     (identity if not given): matrix voxels get ``F = I`` and grain voxels get
-    the constant rotation ``matrix_orientation^T @ grain_orientation`` (so the
-    grain's *physical* orientation is exactly ``grain_orientation``, and if
-    ``grain_orientation`` is not given the field is uniform, i.e. no grain is
-    visible). One ``F(r)``, one field -- the same contract every generator in
-    this module uses; callers that need the region mask separately (e.g. to
+    the constant sample-frame rotation ``grain_orientation @ matrix_orientation^T``
+    (so the grain's *physical* orientation ``R @ reference_orientation`` is
+    exactly ``grain_orientation`` and :meth:`DeformationField.local_Q` returns
+    ``grain_orientation @ B @ hkl`` inside the grain; if ``grain_orientation`` is
+    not given the field is uniform, i.e. no grain is visible). ``F`` is in the
+    sample frame, as everywhere in this package: ``local_Q`` applies ``F^{-T}``
+    to the sample-frame ``G0 = reference_orientation @ B @ hkl``. One ``F(r)``,
+    one field -- the same contract every generator in this module uses; callers that need the region mask separately (e.g. to
     insert a DDD network only inside the grain) should call
     :func:`ellipsoid_mask` with the same ``grain_center_um``/``grain_radius_um``.
 
@@ -140,7 +143,7 @@ def make_grain_in_matrix_field(
 
     eye = torch.eye(3, device=device, dtype=dtype)
     F = eye.expand(n, 3, 3).clone()
-    R_grain = matrix_orientation.transpose(-1, -2) @ grain_orientation
+    R_grain = grain_orientation @ matrix_orientation.transpose(-1, -2)
     F[inside] = R_grain
     latc = torch.as_tensor(lattice_params, device=device, dtype=dtype)
     return DeformationField(

@@ -353,6 +353,25 @@ def dislocation_dipole(
     return [plus, minus]
 
 
+def _sample_frame_distortion(beta_fn, positions, reference_orientation):
+    """Evaluate a crystal-frame distortion field at sample-frame ``positions``.
+
+    Dislocation geometry (Burgers vector, line, slip plane, core position) and
+    its ``beta`` live in the crystal frame, while a :class:`DeformationField`
+    holds sample-frame positions and a sample-frame ``F`` (``local_Q`` applies
+    ``F^{-T}`` to ``G0 = reference_orientation @ B @ hkl``). With
+    ``U = reference_orientation`` the sample-frame distortion is
+    ``U @ beta_c(U^T r) @ U^T``. Returns ``(reference_orientation, beta)``.
+    """
+    device, dtype = positions.device, positions.dtype
+    if reference_orientation is None:
+        U = torch.eye(3, device=device, dtype=dtype)
+        return U, beta_fn(positions)
+    U = torch.as_tensor(reference_orientation, device=device, dtype=dtype)
+    beta_c = beta_fn(positions @ U)                 # rows: (U^T r)^T
+    return U, U @ beta_c @ U.transpose(-1, -2)
+
+
 def dislocation_deformation_field(
     positions: torch.Tensor,
     dislocations: StrohDislocation | Sequence[StrohDislocation],
@@ -364,20 +383,25 @@ def dislocation_deformation_field(
     """Build a :class:`DeformationField` from one or more dislocations by superposition.
 
     Distortions add in linear elasticity: ``F = I + sum_k beta_k``. ``positions`` is
-    ``(N, 3)`` (micrometers). Returns a field ready for the DFXM forward.
+    ``(N, 3)`` (micrometers, sample frame). The dislocations are defined in the
+    crystal frame; ``reference_orientation`` (``U``, crystal -> sample, identity
+    if not given) maps their field into the sample frame,
+    ``F(r) = I + U @ beta_c(U^T r) @ U^T``, so ``g.b`` invisibility and the line
+    direction hold for any mount. Returns a field ready for the DFXM forward.
     """
     if isinstance(dislocations, StrohDislocation):
         dislocations = [dislocations]
     device, dtype = positions.device, positions.dtype
-    beta = torch.zeros(positions.shape[0], 3, 3, device=device, dtype=dtype)
-    for d in dislocations:
-        beta = beta + d.displacement_gradient(positions)
+
+    def beta_fn(pos):
+        beta = torch.zeros(pos.shape[0], 3, 3, device=device, dtype=dtype)
+        for d in dislocations:
+            beta = beta + d.displacement_gradient(pos)
+        return beta
+
+    reference_orientation, beta = _sample_frame_distortion(beta_fn, positions, reference_orientation)
     eye = torch.eye(3, device=device, dtype=dtype)
     F = eye + beta
-    if reference_orientation is None:
-        reference_orientation = torch.eye(3, device=device, dtype=dtype)
-    else:
-        reference_orientation = torch.as_tensor(reference_orientation, device=device, dtype=dtype)
     latc = torch.as_tensor(lattice_params, device=device, dtype=dtype)
     return DeformationField(
         positions=positions, F=F,
@@ -414,9 +438,12 @@ def network_deformation_field(
     Parameters
     ----------
     positions : (N, 3) tensor
-        Voxel centres, micrometers.
+        Voxel centres, micrometers, sample frame.
     network : midas_ddd.DislocationNetwork
-        From ``midas_ddd.read_paradis(...)`` or ``midas_ddd.exadis``.
+        From ``midas_ddd.read_paradis(...)`` or ``midas_ddd.exadis``. Its node
+        coordinates and Burgers vectors are taken in the crystal frame, as for
+        :func:`dislocation_deformation_field`; ``reference_orientation`` maps the
+        field into the sample frame the same way.
     C6 : (6, 6) tensor
         Voigt stiffness. **The finite-segment kernel is isotropic** -- there is
         no closed-form anisotropic finite-segment solution, which is why
@@ -444,16 +471,13 @@ def network_deformation_field(
     """
     from midas_ddd.realspace import network_distortion
 
-    beta = network_distortion(positions, network, C6,
-                              core_radius_um=core_radius_um,
-                              n_quad=n_quad, chunk=chunk)
+    reference_orientation, beta = _sample_frame_distortion(
+        lambda pos: network_distortion(pos, network, C6,
+                                       core_radius_um=core_radius_um,
+                                       n_quad=n_quad, chunk=chunk),
+        positions, reference_orientation)
     device, dtype = positions.device, positions.dtype
     eye = torch.eye(3, device=device, dtype=dtype)
-    if reference_orientation is None:
-        reference_orientation = eye
-    else:
-        reference_orientation = torch.as_tensor(reference_orientation,
-                                                device=device, dtype=dtype)
     latc = torch.as_tensor(lattice_params, device=device, dtype=dtype)
     return DeformationField(
         positions=positions, F=eye + beta,

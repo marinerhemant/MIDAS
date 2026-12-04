@@ -16,6 +16,7 @@ from midas_dfxm.typing import (
     dilatation_ratio,
     g_dot_b,
     recover_burgers,
+    reflection_signal,
     visibility_series,
 )
 
@@ -189,6 +190,35 @@ def test_tilt_boundary_builds_and_superposes():
     field = dislocation_deformation_field(pts, wall)
     assert field.F.shape == (pts.shape[0], 3, 3)
     assert torch.isfinite(field.F).all()
+
+
+def _mount():
+    a = torch.tensor([0.3, -0.5, 0.8], dtype=DT)
+    a = a / a.norm()
+    K = torch.tensor([[0.0, -a[2], a[1]], [a[2], 0.0, -a[0]], [-a[1], a[0], 0.0]], dtype=DT)
+    t = math.radians(37.0)
+    return torch.eye(3, dtype=DT) + math.sin(t) * K + (1 - math.cos(t)) * K @ K
+
+
+@pytest.mark.unit
+def test_field_follows_the_crystal_mount():
+    """F is sample-frame: with U = reference_orientation, the field at sample
+    point r is the crystal field at U^T r rotated by U, so Q(r) = U Q_crystal(U^T r)
+    and every reflection's visibility (hence g.b typing) is mount-independent."""
+    U = _mount()
+    wall = edge_dislocation_wall(CU, burgers=B_LINE, slip_normal=PLANE,
+                                 n_dislocations=3, spacing_um=1.5)
+    g = torch.linspace(-3, 3, 9, dtype=DT)
+    pts_c = torch.stack(torch.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3)
+    pts_s = pts_c @ U.T                                  # sample positions r = U r_c
+    crystal = dislocation_deformation_field(pts_c, wall)
+    mounted = dislocation_deformation_field(pts_s, wall, reference_orientation=U)
+    assert torch.allclose(mounted.F - torch.eye(3, dtype=DT),
+                          U @ (crystal.F - torch.eye(3, dtype=DT)) @ U.T, atol=1e-14)
+    for hkl in [(1, 1, 1), (2, 0, 0), (2, 2, 0), (1, 1, -1)]:
+        assert torch.allclose(mounted.local_Q(hkl), crystal.local_Q(hkl) @ U.T, atol=1e-12)
+        s_c, s_m = reflection_signal(crystal, hkl), reflection_signal(mounted, hkl)
+        assert abs(float(s_m - s_c)) <= 1e-9 * max(float(s_c), 1e-30)
 
 
 @pytest.mark.unit
