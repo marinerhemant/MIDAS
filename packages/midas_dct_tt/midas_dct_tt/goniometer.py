@@ -33,6 +33,12 @@ Two degeneracies, both real
    denominator negate). Enumerating ``(h,k,l)`` and ``(-h,-k,-l)`` separately is
    harmless but redundant.
 
+A third case is a family rather than a pair: ``G`` along the beam
+(``Gs_y = Gs_z = 0``). ``Rx(up)`` leaves it unchanged, so *every* ``up`` works
+and only ``|low| = 90`` aligns it. :func:`topotomo_tilts` raises there, because
+it has no unique answer to return. :func:`reachable_reflections` instead asks
+whether any member of the family fits the envelope.
+
 Orientation input
 -----------------
 Rodrigues vectors in DCT grain maps written by ``pymicro`` (and the ESRF
@@ -136,14 +142,22 @@ def reciprocal_basis(a_A, b_A, c_A, alpha=90.0, beta=90.0, gamma=90.0, *, frame=
     return np.linalg.inv(A).T
 
 
+def _along_beam(Gs):
+    """True when ``Gs = T.T @ G`` has no component off the beam (x) axis."""
+    return abs(Gs[2]) < _EPS and abs(Gs[1]) < _EPS
+
+
 def topotomo_tilts(G_sample, T):
     """Stage tilts ``(up, low)`` in degrees aligning ``G`` to the rotation axis.
 
     Returns the principal branch, ``|up| < 90``. See :func:`tilt_branches` for
     the sibling solution.
+
+    Raises ``ValueError`` when ``G`` is along the beam: ``up`` is then free and
+    there is no unique pair to return (module docstring).
     """
     Gs = np.asarray(T, float).T @ np.asarray(G_sample, float)
-    if abs(Gs[2]) < _EPS and abs(Gs[1]) < _EPS:
+    if _along_beam(Gs):
         raise ValueError("G is along the beam; the tilt solution is degenerate")
     ut = math.atan2(Gs[1], Gs[2]) if abs(Gs[2]) > _EPS else math.copysign(math.pi / 2, Gs[1])
     # atan2 spans (-180, 180]; fold to the principal branch so the sibling is
@@ -194,6 +208,10 @@ def reachable_reflections(orientation, B, wavelength_A, *, envelope,
     Returns
     -------
     list of ``(hkl, up_deg, low_deg)``, the tilts being the branch that fits.
+    A reflection whose ``G`` is along the beam is aligned by ``|low| = 90``
+    at any ``up``. It is reported as ``(hkl, 0.0, 90.0)`` when the ``low``
+    envelope allows 90 deg, and skipped otherwise; ``-90`` aligns it equally
+    well. It does not raise the way :func:`topotomo_tilts` does.
 
     Notes
     -----
@@ -218,6 +236,16 @@ def reachable_reflections(orientation, B, wavelength_A, *, envelope,
         G = orientation @ (B @ np.array(hkl, float))
         n = float(np.linalg.norm(G))
         if n < _EPS or 1.0 / n < wavelength_A / 2.0:      # |B @ hkl| = 1/d
+            continue
+        Gs = T.T @ G
+        if _along_beam(Gs):
+            # up is free here (Rx leaves a beam-parallel G unchanged), so take the
+            # smallest, 0. Both low = +90 and -90 align G, and the limit as G nears
+            # the beam depends on the side it comes from. +90 is a fixed convention,
+            # so G and -G report the same tilts (the Friedel symmetry above).
+            if env_u >= 0.0 and env_l >= 90.0:
+                out.append((hkl, 0.0, 90.0))
+                seen.add(hkl)
             continue
         for ut, lt in tilt_branches(G, T):
             if abs(ut) <= env_u and abs(lt) <= env_l:
